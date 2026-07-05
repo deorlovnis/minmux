@@ -1,0 +1,23 @@
+{
+  "name": "pi-minmux",
+  "version": "0.1.0",
+  "description": "Minimal orchestrator/executor multiplexing for Pi. The main agent only reasons and delegates; a cheap DeepSeek sub-agent executes web-search, file edits, system queries, and summaries in a child session linked to the parent.",
+  "keywords": ["pi-package"],
+  "license": "MIT",
+  "type": "module",
+  "author": "",
+  "repository": {
+    "type": "git",
+    "url": ""
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
