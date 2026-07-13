@@ -25,8 +25,7 @@
  * • No postLinkChildSession
  */
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -42,61 +41,10 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 
-// ─── Debug logging (env-gated; no-op by default) ────────────────────────
-const DEBUG = !!process.env.MINMUX_DEBUG;
-const DEBUG_LOG = "/tmp/minmux-debug.log";
-function dbg(msg: string): void {
-  if (!DEBUG) return;
-  try {
-    appendFileSync(DEBUG_LOG, `[${new Date().toISOString()}] ${msg}\n`);
-  } catch {
-    /* swallow */
-  }
-}
-
-// ─── Types ──────────────────────────────────────────────────────────────────
-
-interface Delegation {
-  jobId: number;
-  goal: string;
-  model: string;
-  tools: string[];
-  cwd: string;
-  childSessionFile: string;
-  proc: ChildProcess | null;
-  status: "running" | "done" | "failed" | "cancelled";
-  result: string;
-  stderr: string;
-  errorMessage?: string;
-  startedAt: number;
-  finishedAt?: number;
-  delivered: boolean; // set TRUE only after a successful sendUserMessage
-}
-
-/** Cached token stats for a child session (read from disk by interval, not in render) */
-interface ChildStats {
-  in: number;
-  out: number;
-}
-
-// ─── Constants ──────────────────────────────────────────────────────────────
-
-const DEFAULT_MODEL = "deepseek/deepseek-v4-flash";
-
-const DEFAULT_TOOLS = [
-  "web_search",
-  "fetch_content",
-  "get_search_content",
-  "read",
-  "bash",
-  "edit",
-  "write",
-  "grep",
-  "find",
-  "ls",
-];
-
-const EXECUTOR_THINKING = "off";
+import type { Delegation } from "./types";
+import type { ChildStats } from "./types";
+import { DEFAULT_MODEL, DEFAULT_TOOLS, EXECUTOR_THINKING } from "./constants";
+import { dbg, splitModel, getFinalText, fmtTokens, shortenPath, formatResult } from "./util";
 
 // ─── Module-level state ─────────────────────────────────────────────────────
 
@@ -165,45 +113,7 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
   }
 }
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-function splitModel(model: string): { provider?: string; id: string } {
-  const idx = model.lastIndexOf("/");
-  if (idx === -1) return { id: model };
-  return { provider: model.slice(0, idx), id: model.slice(idx + 1) };
-}
-
-function getFinalText(messages: Array<Record<string, any>>): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role === "assistant") {
-      for (const part of m.content ?? []) {
-        if (part.type === "text" && part.text?.trim()) return part.text;
-      }
-    }
-  }
-  return "";
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return m % 1 === 0 ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  if (n >= 1000) {
-    const k = n / 1000;
-    return k % 1 === 0 ? `${k}K` : `${k.toFixed(1)}K`;
-  }
-  return String(n);
-}
-
-function shortenPath(p: string): string {
-  if (!p) return "";
-  const home = process.env.HOME;
-  let s = home && p.startsWith(home) ? "~" + p.slice(home.length) : p;
-  if (s.length > 20) s = ".../" + (s.split("/").pop() ?? "");
-  return s;
-}
+// ─── Helpers (imported from util.ts) ─────────────────────────────────────
 
 function getRunningDelegations(): Delegation[] {
   return [...delegations.values()].filter((d) => d.status === "running");
@@ -315,20 +225,6 @@ function stopChildStatsIntervalIfEmpty(): void {
     childStatsInterval = null;
     childStats.clear();
   }
-}
-
-// ─── Result formatting ─────────────────────────────────────────────────────
-
-function formatResult(d: Delegation): string {
-  let s = `>> Delegation #${d.jobId} (${d.status}):\n${d.result}`;
-  if (d.status === "failed") {
-    if (d.stderr) s += `\nstderr: ${d.stderr.slice(0, 2000)}`;
-    if (d.errorMessage) s += `\nerror: ${d.errorMessage}`;
-  }
-  if (!d.result && d.status === "cancelled") {
-    s = `>> Delegation #${d.jobId} (cancelled)`;
-  }
-  return s;
 }
 
 // ─── Delivery — send pending results to orchestrator via sendUserMessage ──
