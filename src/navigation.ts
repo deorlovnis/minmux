@@ -1,0 +1,233 @@
+/**
+ * Tmux-based navigation for pi-minmux delegations.
+ *
+ * Provides:
+ * - inspectInTmux: open a delegation child session in a new tmux window
+ * - buildConversationItems: build SelectItem[] for the overlay
+ * - makeSelectListTheme: theme for the SelectList
+ * - registerNavigation: registers alt+1..alt+9 and alt+0 shortcuts
+ *
+ * @module
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  Theme,
+} from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  visibleWidth,
+  SelectList,
+  type SelectItem,
+  type Component,
+} from "@earendil-works/pi-tui";
+import type { Delegation } from "./types";
+import { dbg, splitModel } from "./util";
+import {
+  getDelegation,
+  getAllDelegations,
+  getParentSessionFile,
+} from "./state";
+
+// ─── Tmux inspection helper ─────────────────────────────────────────────────
+
+/**
+ * Open a delegation's child session in a new tmux window (or focus an existing one).
+ *
+ * @param d - The delegation to inspect
+ * @param ctx - Extension context for notifications
+ * @returns true if the window was opened/focused; false otherwise
+ */
+function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
+  if (!process.env.TMUX) {
+    ctx.ui.notify("Run pi inside tmux to inspect delegations", "warning");
+    return false;
+  }
+  if (d.status === "running") {
+    ctx.ui.notify(`Delegation #${d.jobId} still running; wait for it to finish`, "info");
+    return false;
+  }
+  if (!d.childSessionFile) {
+    ctx.ui.notify(`Delegation #${d.jobId} has no session file`, "info");
+    return false;
+  }
+  const label = `mx-${d.jobId}`;
+  // Focus existing window if already open
+  try {
+    const r = spawnSync("tmux", ["select-window", "-t", label], { stdio: "ignore" });
+    if (r.status === 0) return true;
+  } catch (err: any) {
+    dbg(`inspectInTmux select-window #${d.jobId}: ${err?.message ?? err}`);
+  }
+  // Open a new tmux window running pi on the child session
+  try {
+    const proc = spawn(
+      "tmux",
+      ["new-window", "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile],
+      { stdio: "ignore", detached: true },
+    );
+    proc.unref();
+    return true;
+  } catch (err: any) {
+    dbg(`inspectInTmux new-window #${d.jobId}: ${err?.message ?? err}`);
+    ctx.ui.notify(`Failed to open tmux window: ${err?.message ?? err}`, "error");
+    return false;
+  }
+}
+
+// ─── Build SelectItem[] for conversations overlay ───────────────────────
+
+/**
+ * Build a list of SelectItems representing all delegations (plus the main session).
+ *
+ * @returns Array of SelectItem objects for the overlay list
+ */
+function buildConversationItems(): SelectItem[] {
+  const items: SelectItem[] = [];
+  // Main/parent session as first item
+  const psf = getParentSessionFile();
+  if (psf) {
+    items.push({
+      value: psf,
+      label: "main",
+      description: "Parent orchestrator session",
+    });
+  }
+  for (const d of getAllDelegations()) {
+    const statusChar =
+      d.status === "running"
+        ? "*"
+        : d.status === "done"
+          ? "+"
+          : d.status === "failed"
+            ? "x"
+            : "!";
+    const modelId = splitModel(d.model).id;
+    const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
+    // Read child message count (best-effort)
+    let msgCount = "?";
+    try {
+      const child = SessionManager.open(d.childSessionFile);
+      const count = child.getEntries().length;
+      msgCount = String(count);
+    } catch {
+      /* best-effort */
+    }
+    const label = `#${d.jobId} [${statusChar} ${d.status}] ${modelId}  ${goalSummary}`;
+    const description = `Delegation #${d.jobId} -- ${d.status} -- ${modelId} -- ${msgCount} msgs`;
+    items.push({
+      value: d.childSessionFile,
+      label,
+      description,
+    });
+  }
+  return items;
+}
+
+// ─── SelectList theme helpers ─────────────────────────────────────────────
+
+/**
+ * Create a theme adapter for SelectList using Pi's theme colors.
+ *
+ * @param theme - Pi theme object
+ * @returns Theme functions for SelectList
+ */
+function makeSelectListTheme(theme: Theme) {
+  return {
+    selectedPrefix: (text: string) => theme.fg("accent", text),
+    selectedText: (text: string) => theme.fg("accent", text),
+    description: (text: string) => theme.fg("dim", text),
+    scrollInfo: (text: string) => theme.fg("dim", text),
+    noMatch: (text: string) => theme.fg("warning", text),
+  };
+}
+
+// ─── Register navigation shortcuts ──────────────────────────────────────────
+
+/**
+ * Register keyboard shortcuts for delegation navigation:
+ * - alt+1..alt+9 open delegation N in a new tmux window
+ * - alt+0 opens a selectable list overlay of all delegations
+ *
+ * @param pi - ExtensionAPI instance
+ */
+export function registerNavigation(pi: ExtensionAPI): void {
+  // ── Keyboard shortcuts for tmux-based navigation ──────────────────────
+  // alt+1..alt+9 open delegation N in a new tmux window
+  // alt+0 opens a selectable list overlay
+
+  const altDigits: Array<"alt+1" | "alt+2" | "alt+3" | "alt+4" | "alt+5" | "alt+6" | "alt+7" | "alt+8" | "alt+9"> = [
+    "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
+  ];
+  for (let i = 0; i < altDigits.length; i++) {
+    const key = altDigits[i]!;
+    const jobId = i + 1;
+    pi.registerShortcut(key, {
+      description: `Open delegation #${jobId} in a new tmux window`,
+      handler: async (ctx: ExtensionContext) => {
+        const d = getDelegation(jobId);
+        if (!d) {
+          ctx.ui.notify(`No delegation #${jobId}`, "info");
+          return;
+        }
+        inspectInTmux(d, ctx);
+      },
+    });
+  }
+
+  // alt+0 opens a selectable list overlay of all delegations
+  pi.registerShortcut("alt+0", {
+    description: "List all delegations and open one in tmux",
+    handler: async (ctx: ExtensionContext) => {
+      const chosen = await ctx.ui.custom<string | null>(
+        (_tuiParam, theme, _keybindings, done) => {
+          const items = buildConversationItems();
+          const selectList = new SelectList(items, 15, makeSelectListTheme(theme));
+          selectList.onSelect = (item: SelectItem) => {
+            done(item.value);
+          };
+          selectList.onCancel = () => {
+            done(null);
+          };
+          return {
+            render(width: number): string[] {
+              const header = theme.fg("accent", " Delegations ");
+              const border = theme.fg("border", "-");
+              const innerW = Math.max(1, width - 2);
+              const side = Math.floor(Math.max(0, innerW - visibleWidth(header)) / 2);
+              const topBorder = border.repeat(side);
+              const topBorder2 = border.repeat(Math.max(0, innerW - visibleWidth(header) - side));
+              const result = [topBorder + header + topBorder2];
+              for (const line of selectList.render(innerW)) {
+                result.push(" " + line);
+              }
+              result.push(theme.fg("dim", " up/down move * enter/right open in tmux * left/esc cancel"));
+              return result;
+            },
+            invalidate(): void {
+              /* no-op */
+            },
+            handleInput(data: string): void {
+              selectList.handleInput(data);
+            },
+          };
+        },
+        { overlay: true, overlayOptions: { anchor: "center", width: 72, maxHeight: 22 } },
+      );
+      if (!chosen) return;
+      if (getParentSessionFile() && chosen === getParentSessionFile()) {
+        ctx.ui.notify("Main session is already open", "info");
+        return;
+      }
+      for (const d of getAllDelegations()) {
+        if (d.childSessionFile === chosen) {
+          inspectInTmux(d, ctx);
+          return;
+        }
+      }
+      ctx.ui.notify("That session is no longer available", "info");
+    },
+  });
+}
