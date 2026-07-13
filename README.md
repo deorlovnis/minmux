@@ -83,8 +83,8 @@ When a delegate is running, the TUI footer shows **active** delegations only
 
 | Shortcut | Action |
 |----------|--------|
-| `shift+1` .. `shift+9` | Open delegation #N's session in a new tmux window (interactive pi on that child session) |
-| `shift+0` | List all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels |
+| `shift+1` .. `shift+9` | Open the 1st..9th **most-recent** delegation (1 = newest) in a new tmux window. The latest delegation (e.g. #16) is always shift+1 — the access key is by **recency**, not the jobId |
+| `shift+0` | List **all** delegations newest-first (with jobId/status/goal); up/down move, enter/right opens in tmux, left/esc cancels — use this for older or high-numbered delegations |
 
 Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the
 window (exit pi) when done inspecting.

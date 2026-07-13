@@ -26,7 +26,6 @@ import {
 import type { Delegation } from "./types";
 import { dbg, splitModel } from "./util";
 import {
-  getDelegation,
   getAllDelegations,
   getParentSessionFile,
 } from "./state";
@@ -84,6 +83,24 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
  *
  * @returns Array of SelectItem objects for the overlay list
  */
+/**
+ * Get all delegations sorted newest-first (by descending jobId).
+ *
+ * @param limit - Optional max count to return
+ * @returns Delegations sorted by recency (newest first)
+ */
+function getRecentDelegations(limit?: number): Delegation[] {
+  const all = getAllDelegations();
+  all.sort((a, b) => b.jobId - a.jobId);
+  return limit ? all.slice(0, limit) : all;
+}
+
+/**
+ * Build a list of SelectItems representing all delegations (plus the main session).
+ * Delegations are listed newest-first.
+ *
+ * @returns Array of SelectItem objects for the overlay list
+ */
 function buildConversationItems(): SelectItem[] {
   const items: SelectItem[] = [];
   // Main/parent session as first item
@@ -95,7 +112,8 @@ function buildConversationItems(): SelectItem[] {
       description: "Parent orchestrator session",
     });
   }
-  for (const d of getAllDelegations()) {
+  // Delegations newest-first
+  for (const d of getRecentDelegations()) {
     const statusChar =
       d.status === "running"
         ? "*"
@@ -168,13 +186,14 @@ export function registerNavigation(pi: ExtensionAPI): void {
   const shiftKeys: ShiftDigitKey[] = ["!", "@", "#", "$", "%", "^", "&", "*", "("];
   for (let i = 0; i < shiftKeys.length; i++) {
     const key = shiftKeys[i]!;
-    const jobId = i + 1;
+    const rank = i + 1; // 1-based recency rank (1 = newest)
     pi.registerShortcut(key, {
-      description: `Open delegation #${jobId} in a new tmux window`,
+      description: `Open delegation #${rank} in a new tmux window`,
       handler: async (ctx: ExtensionContext) => {
-        const d = getDelegation(jobId);
+        const recent = getRecentDelegations(9);
+        const d = recent[i]; // index = rank-1
         if (!d) {
-          ctx.ui.notify(`No delegation #${jobId}`, "info");
+          ctx.ui.notify(`No delegation at position ${rank}`, "info");
           return;
         }
         inspectInTmux(d, ctx);

@@ -29,8 +29,9 @@ You are the **orchestrator**. Your job is to *think*, decompose, plan, and synth
 
 ## Footer & Navigation (informational)
 - The TUI footer shows only **running** (active) delegations. Completed delegations disappear once their result is delivered.
-- `shift+1`..`shift+9`: open delegation #N's session in a new tmux window (interactive pi on that child session).
-- `shift+0`: list all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels.
+- `shift+1`..`shift+9`: open the 1st..9th **most-recent** delegation (1 = newest) in a new tmux window. The latest delegation (e.g. #16) is always shift+1 — the access key is by **recency**, not the jobId.
+- `shift+0`: list **all** delegations newest-first (with jobId/status/goal); up/down move, enter/right opens in tmux, left/esc cancels. Use this for older or high-numbered delegations.
+- The jobId (e.g. #16) is the **identity** shown in the transcript/overlay; the shift+ key is by recency position (1=newest), NOT the jobId.
 - Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the window (exit pi) when done.
 - `/d` and `/mx` are removed/deprecated. Use the keyboard shortcuts instead.
 - Pi must be run inside tmux for delegation inspection.

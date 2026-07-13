@@ -12,6 +12,7 @@ import {
 import { splitModel, fmtTokens } from "./util";
 import {
   getRunningDelegations,
+  getAllDelegations,
   getChildStat,
   getCachedStats,
   refreshStats,
@@ -74,15 +75,22 @@ export function createFooter(): (
         lines.push(truncateToWidth(line1, width));
 
         // --- Lines 2+: running delegation lines ---
+        // Compute recency ranks: sort all delegations newest-first by jobId
+        const allSorted = getAllDelegations().sort((a, b) => b.jobId - a.jobId);
+        const rankMap = new Map<number, number>(); // jobId -> 1-based rank
+        allSorted.forEach((d, idx) => rankMap.set(d.jobId, idx + 1));
+
         for (const d of runningDel) {
           const modelId = splitModel(d.model).id;
           const cs2 = getChildStat(d.jobId);
           const childIn = cs2?.in ?? 0;
           const childOut = cs2?.out ?? 0;
           const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
+          const rank = rankMap.get(d.jobId) ?? 999;
+          const hint = rank <= 9 ? `[shift+${rank}]` : `[shift+0]`;
           const line = theme.fg(
             "dim",
-            `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [shift+${d.jobId}] ${goalSummary}`,
+            `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} ${hint} ${goalSummary}`,
           );
           lines.push(truncateToWidth(line, width));
         }
