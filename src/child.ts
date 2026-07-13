@@ -9,6 +9,9 @@
  */
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Delegation } from "./types";
 import { EXECUTOR_THINKING } from "./constants";
@@ -20,6 +23,27 @@ import {
   requestRender as updateFooter,
 } from "./state";
 import { deliverPending } from "./delivery";
+
+/** Tools provided by the `pi-web-access` extension package. */
+const WEB_ACCESS_TOOLS = new Set([
+  "web_search",
+  "fetch_content",
+  "get_search_content",
+]);
+
+/**
+ * Locate the installed `pi-web-access` extension directory under the pi agent
+ * dir, if present. Used to load web tools in the child without pulling in
+ * other extensions (some extensions break non-interactive `-p` mode).
+ *
+ * @returns Absolute path to the package dir, or null if not found.
+ */
+function findWebAccessPath(): string | null {
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const candidate = path.join(agentDir, "npm", "node_modules", "pi-web-access");
+  return existsSync(candidate) ? candidate : null;
+}
 
 /**
  * Spawn a background `pi` executor process for the given delegation.
@@ -42,8 +66,24 @@ export function spawnChild(d: Delegation, pi: ExtensionAPI): void {
     "--thinking", EXECUTOR_THINKING,
     "-t", d.tools.join(","),
     "--no-skills",
+    // Disable extension discovery: some installed extensions (e.g.
+    // pi-tool-guard) intercept tool calls and break non-interactive `-p`
+    // mode, causing the child to emit zero output and exit 0 — which is why
+    // delegations came back empty. `--no-extensions` still allows explicit
+    // `-e` loads, so we re-load only pi-web-access when web tools are needed.
+    "--no-extensions",
   ];
   if (provider) cliArgs.push("--provider", provider);
+  // If the delegation needs web tools, load the pi-web-access extension
+  // explicitly (it provides web_search / fetch_content / get_search_content).
+  if (d.tools.some((t) => WEB_ACCESS_TOOLS.has(t))) {
+    const waPath = findWebAccessPath();
+    if (waPath) {
+      cliArgs.push("-e", waPath);
+    } else {
+      dbg(`spawnChild #${d.jobId}: web tools requested but pi-web-access not found; web_search will be unavailable`);
+    }
+  }
   cliArgs.push(d.goal);
 
   const proc = spawn("pi", cliArgs, {
