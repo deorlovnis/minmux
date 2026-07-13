@@ -9,8 +9,8 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { dbg, shortenPath, fmtTokens } from "./util";
 import type { Delegation, ChildStats } from "./types";
-import { dbg } from "./util";
 
 /** Shape of the TUI object passed to footer factories. */
 interface TuiRef {
@@ -241,6 +241,58 @@ export function stopChildStatsIntervalIfEmpty(): void {
     clearInterval(si);
     setChildStatsInterval(null);
     clearChildStats();
+  }
+}
+
+// ─── Stats refresh ─────────────────────────────────────────────────────────
+
+/**
+ * Refresh cached display stats from the current extension context and footer data.
+ * Called on turn_end, agent_settled, and branch changes.
+ */
+export function refreshStats(): void {
+  const ctx = getCtx();
+  const fd = getFooterData();
+  if (!ctx || !fd) return;
+  try {
+    const dir = shortenPath(ctx.cwd);
+    let branch = "";
+    try {
+      branch = fd.getGitBranch() || "";
+    } catch {
+      /* ignore */
+    }
+    let modelId = "no-model";
+    let inToks = 0;
+    let outToks = 0;
+    let ctxWindow = 0;
+    let ctxTokens = 0;
+    let ctxPercent = 0;
+    try {
+      modelId = ctx.model?.id ?? "no-model";
+      ctxWindow = ctx.model?.contextWindow ?? 0;
+      // Use getContextUsage for context-level info
+      const usage = ctx.getContextUsage();
+      if (usage) {
+        ctxTokens = usage.tokens ?? 0;
+        ctxWindow = usage.contextWindow;
+        ctxPercent = usage.percent ?? 0;
+      }
+      for (const e of ctx.sessionManager.getBranch()) {
+        if (e.type === "message" && e.message?.role === "assistant") {
+          const u = (e.message as any).usage;
+          if (u) {
+            inToks += u.input || 0;
+            outToks += u.output || 0;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    setCachedStats({ dir, branch, modelId, ctxTokens, ctxWindow, ctxPercent, inToks, outToks });
+  } catch (err: any) {
+    dbg(`refreshStats error: ${err?.message}`);
   }
 }
 

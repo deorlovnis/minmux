@@ -34,7 +34,6 @@ import type {
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  truncateToWidth,
   visibleWidth,
   SelectList,
   type SelectItem,
@@ -44,37 +43,29 @@ import {
 import type { Delegation } from "./types";
 import type { ChildStats } from "./types";
 import { DEFAULT_MODEL, DEFAULT_TOOLS, EXECUTOR_THINKING } from "./constants";
-import { dbg, splitModel, getFinalText, fmtTokens, shortenPath, formatResult } from "./util";
+import { dbg, splitModel, getFinalText } from "./util";
 import { spawnChild } from "./child";
 import { deliverPending } from "./delivery";
 import {
-  getDelegations,
   getDelegation,
   setDelegation,
   clearDelegations,
-  getRunningDelegations,
   getAllDelegations,
-  getCounter,
-  setCounter,
   incrementCounter,
   getParentSessionFile,
   setParentSessionFile,
-  getTui,
-  setTui,
-  getFooterData,
-  setFooterData,
   getCtx,
   setCtx,
-  getChildStats,
-  getChildStat,
-  setChildStat,
+  setCounter,
+  setTui,
+  setFooterData,
   clearChildStats,
   getChildStatsInterval,
   setChildStatsInterval,
-  getCachedStats,
-  setCachedStats,
+  refreshStats,
   requestRender,
 } from "./state";
+import { createFooter } from "./footer";
 
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
@@ -117,51 +108,7 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
 
 
 
-function refreshStats(): void {
-  const ctx = getCtx();
-  const fd = getFooterData();
-  if (!ctx || !fd) return;
-  try {
-    const dir = shortenPath(ctx.cwd);
-    let branch = "";
-    try {
-      branch = fd.getGitBranch() || "";
-    } catch {
-      /* ignore */
-    }
-    let modelId = "no-model";
-    let inToks = 0;
-    let outToks = 0;
-    let ctxWindow = 0;
-    let ctxTokens = 0;
-    let ctxPercent = 0;
-    try {
-      modelId = ctx.model?.id ?? "no-model";
-      ctxWindow = ctx.model?.contextWindow ?? 0;
-      // Use getContextUsage for context-level info
-      const usage = ctx.getContextUsage();
-      if (usage) {
-        ctxTokens = usage.tokens ?? 0;
-        ctxWindow = usage.contextWindow;
-        ctxPercent = usage.percent ?? 0;
-      }
-      for (const e of ctx.sessionManager.getBranch()) {
-        if (e.type === "message" && e.message?.role === "assistant") {
-          const u = (e.message as any).usage;
-          if (u) {
-            inToks += u.input || 0;
-            outToks += u.output || 0;
-          }
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    setCachedStats({ dir, branch, modelId, ctxTokens, ctxWindow, ctxPercent, inToks, outToks });
-  } catch (err: any) {
-    dbg(`refreshStats error: ${err?.message}`);
-  }
-}
+
 
 // ─── Build SelectItem[] for conversations overlay ───────────────────────
 
@@ -280,66 +227,7 @@ export default function (pi: ExtensionAPI) {
     setCounter(maxJobId);
 
     // Install custom footer
-    ctx.ui.setFooter((tui, theme, footerData) => {
-      setTui(tui);
-      setFooterData(footerData);
-
-      // Initial stats refresh
-      refreshStats();
-
-      // Recompute stats on branch change
-      const unsubBranch = footerData.onBranchChange(() => {
-        refreshStats();
-        tui.requestRender();
-      });
-
-      return {
-        dispose: () => {
-          unsubBranch();
-          setTui(null);
-          setFooterData(null);
-        },
-        invalidate() {},
-        render(width: number): string[] {
-          const lines: string[] = [];
-          const runningDel = getRunningDelegations();
-
-          // --- Line 1: main session stats (always shown) ---
-          const cs = getCachedStats();
-          const branchPart = cs.branch
-            ? theme.fg("accent", cs.branch) + " "
-            : "";
-          let ctxInfo = "";
-          if (cs.ctxWindow > 0) {
-            ctxInfo = `ctx:${fmtTokens(cs.ctxTokens)}/${fmtTokens(cs.ctxWindow)}`;
-            if (cs.ctxPercent > 0) {
-              ctxInfo += ` ${cs.ctxPercent}%`;
-            }
-          }
-          const line1 = theme.fg(
-            "dim",
-            `${cs.dir} ${theme.fg("text", "|")} ${branchPart}${cs.modelId} ${theme.fg("text", "|")} ${ctxInfo} ${theme.fg("text", "|")} in:${fmtTokens(cs.inToks)} out:${fmtTokens(cs.outToks)}`,
-          );
-          lines.push(truncateToWidth(line1, width));
-
-          // --- Lines 2+: running delegation lines ---
-          for (const d of runningDel) {
-            const modelId = splitModel(d.model).id;
-            const cs = getChildStat(d.jobId);
-            const childIn = cs?.in ?? 0;
-            const childOut = cs?.out ?? 0;
-            const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
-            const line = theme.fg(
-              "dim",
-              `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [alt+${d.jobId}] ${goalSummary}`,
-            );
-            lines.push(truncateToWidth(line, width));
-          }
-
-          return lines;
-        },
-      };
-    });
+    ctx.ui.setFooter(createFooter());
 
     // Post-setup: ensure stats are fresh (footer factory already called refreshStats,
     // but may race with session setup)
