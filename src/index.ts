@@ -14,7 +14,7 @@
  *   results arrive as separate >> Delegation #N messages.
  * • Children OUTLIVE the tool call's signal/signal; killed only on session_shutdown.
  * • Footer shows only running delegations (live progress).
- * • Navigation: alt+0 (list overlay), alt+1..alt+9 (direct open in tmux window).
+ * • Navigation: shift+0 (list overlay), shift+1..shift+9 (direct open in tmux window).
  */
 
 import type {

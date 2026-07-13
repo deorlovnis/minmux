@@ -5,7 +5,7 @@
  * - inspectInTmux: open a delegation child session in a new tmux window
  * - buildConversationItems: build SelectItem[] for the overlay
  * - makeSelectListTheme: theme for the SelectList
- * - registerNavigation: registers alt+1..alt+9 and alt+0 shortcuts
+ * - registerNavigation: registers shift+1..shift+9 and shift+0 shortcuts
  *
  * @module
  */
@@ -148,21 +148,26 @@ function makeSelectListTheme(theme: Theme) {
 
 /**
  * Register keyboard shortcuts for delegation navigation:
- * - alt+1..alt+9 open delegation N in a new tmux window
- * - alt+0 opens a selectable list overlay of all delegations
+ * - shift+1..shift+9 open delegation N in a new tmux window
+ * - shift+0 opens a selectable list overlay of all delegations
+ *
+ * Note: shift+digit keys send symbol characters (!@#$%^&*()). The shortcuts
+ * are registered against those symbols because that is what the terminal sends.
  *
  * @param pi - ExtensionAPI instance
  */
 export function registerNavigation(pi: ExtensionAPI): void {
   // ── Keyboard shortcuts for tmux-based navigation ──────────────────────
-  // alt+1..alt+9 open delegation N in a new tmux window
-  // alt+0 opens a selectable list overlay
+  // shift+1..shift+9 open delegation N in a new tmux window
+  // shift+0 opens a selectable list overlay
+  //
+  // Terminals send shift+digit as the shifted symbol, not as "shift+1".
+  // So shortcuts are registered with the symbol keys (e.g. "!" for shift+1).
 
-  const altDigits: Array<"alt+1" | "alt+2" | "alt+3" | "alt+4" | "alt+5" | "alt+6" | "alt+7" | "alt+8" | "alt+9"> = [
-    "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
-  ];
-  for (let i = 0; i < altDigits.length; i++) {
-    const key = altDigits[i]!;
+  type ShiftDigitKey = "!" | "@" | "#" | "$" | "%" | "^" | "&" | "*" | "(";
+  const shiftKeys: ShiftDigitKey[] = ["!", "@", "#", "$", "%", "^", "&", "*", "("];
+  for (let i = 0; i < shiftKeys.length; i++) {
+    const key = shiftKeys[i]!;
     const jobId = i + 1;
     pi.registerShortcut(key, {
       description: `Open delegation #${jobId} in a new tmux window`,
@@ -177,8 +182,8 @@ export function registerNavigation(pi: ExtensionAPI): void {
     });
   }
 
-  // alt+0 opens a selectable list overlay of all delegations
-  pi.registerShortcut("alt+0", {
+  // shift+0 sends ")" - opens a selectable list overlay of all delegations
+  pi.registerShortcut(")", {
     description: "List all delegations and open one in tmux",
     handler: async (ctx: ExtensionContext) => {
       const chosen = await ctx.ui.custom<string | null>(

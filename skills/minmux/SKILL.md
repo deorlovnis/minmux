@@ -29,12 +29,13 @@ You are the **orchestrator**. Your job is to *think*, decompose, plan, and synth
 
 ## Footer & Navigation (informational)
 - The TUI footer shows only **running** (active) delegations. Completed delegations disappear once their result is delivered.
-- `alt+1`..`alt+9`: open delegation #N's session in a new tmux window (interactive pi on that child session).
-- `alt+0`: list all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels.
+- `shift+1`..`shift+9`: open delegation #N's session in a new tmux window (interactive pi on that child session).
+- `shift+0`: list all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels.
 - Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the window (exit pi) when done.
 - `/d` and `/mx` are removed/deprecated. Use the keyboard shortcuts instead.
 - Pi must be run inside tmux for delegation inspection.
 - The human user controls navigation; this is informational for you.
+- **Tradeoff:** shift+digit sends a symbol (!@#$%^&*()), so typing those symbols in the editor triggers navigation instead of inserting the character. Paste or use the list overlay to insert them.
 
 ## When NOT to use this skill
 - The task is pure reasoning, planning, or synthesis — handle it yourself.

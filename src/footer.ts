@@ -82,7 +82,7 @@ export function createFooter(): (
           const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
           const line = theme.fg(
             "dim",
-            `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [alt+${d.jobId}] ${goalSummary}`,
+            `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [shift+${d.jobId}] ${goalSummary}`,
           );
           lines.push(truncateToWidth(line, width));
         }

@@ -83,13 +83,17 @@ When a delegate is running, the TUI footer shows **active** delegations only
 
 | Shortcut | Action |
 |----------|--------|
-| `alt+1` .. `alt+9` | Open delegation #N's session in a new tmux window (interactive pi on that child session) |
-| `alt+0` | List all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels |
+| `shift+1` .. `shift+9` | Open delegation #N's session in a new tmux window (interactive pi on that child session) |
+| `shift+0` | List all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels |
 
 Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the
 window (exit pi) when done inspecting.
 
 `/d` and `/mx` are **removed/deprecated**. Use the keyboard shortcuts instead.
+
+**Tradeoff:** since shift+digit sends a symbol (!@#$%^&*()), pressing those
+symbols in the editor triggers navigation instead of inserting the character.
+If you need to type those symbols, paste them or use the list overlay.
 
 ## Debug logging
 
@@ -119,7 +123,7 @@ pi -e /absolute/path/to/pi-minmux
 Then restart Pi so the extension and skill load.
 
 > **Note:** The extension uses `tmux` for delegation inspection. Run Pi inside
-> tmux to use `alt+0` / `alt+1..alt+9` shortcuts.
+> tmux to use `shift+0` / `shift+1..shift+9` shortcuts.
 
 ## Configure
 
