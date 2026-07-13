@@ -4,19 +4,31 @@ Minimal orchestrator/executor multiplexing for [Pi](https://pi.dev).
 
 The main agent (your default model, e.g. GLM-5.2) **only reasons** — it decomposes
 the request, plans, and synthesizes. Concrete execution (web search, file edits,
-system queries, summaries) is **delegated** to a cheap executor sub-agent
-(default: DeepSeek V4 Flash) running in a fresh **child session** linked to the
-current session. The executor returns only its final result.
+system queries, summaries) is **delegated** via an **async fire-and-forget** call to a
+cheap executor sub-agent (default: DeepSeek V4 Flash) running in a fresh **child
+session** linked to the current session. The delegate returns **immediately** (non-blocking);
+results are delivered automatically as `>> Delegation` messages when the child finishes.
 
 ```
-user ──► orchestrator (GLM-5.2, thinking only)
-              │
-              ├── delegate(goal="search apple pie recipe") ──► executor (DeepSeek Flash, child session)
-              │                                                     │ web_search, read, bash, …
-              │   ◄── final result only ──────────────────────────┘
-              ├── delegate(goal="edit src/auth.ts to add …") ──► executor (child session)
-              │   ◄── final result only ──────────────────────────┘
-              └── synthesizes and replies to the user
+user ---- orchestrator (GLM-5.2, thinking only)
+              |
+              +-- delegate(goal="search apple pie recipe") --> returns IMMEDIATELY (job #1)
+              |       |                                            background child --> web_search ...
+              |       |
+              +-- delegate(goal="edit src/auth.ts to add ...") --> returns IMMEDIATELY (job #2)
+              |       |                                            background child --> read, edit ...
+              |       |
+              |   [turn ends -- orchestrator waits]
+              |
+              |   [child #1 finishes]
+              |       |
+              |   <-- ">> Delegation #1 (done): <recipe>"   (auto-delivered via sendUserMessage)
+              |
+              |   [child #2 finishes]
+              |       |
+              |   <-- ">> Delegation #2 (done): <edit result>"  (auto-delivered via sendUserMessage)
+              |
+              +-- synthesizes results and replies to the user
 ```
 
 ## What it does
@@ -25,15 +37,60 @@ user ──► orchestrator (GLM-5.2, thinking only)
 - Registers one skill: **`minmux`** — instructs the orchestrator to think and
   delegate instead of running tools itself.
 - Each `delegate` call:
-  1. Creates a child session via `SessionManager.create(cwd, undefined, { parentSession })`.
+  1. **Returns immediately** (non-blocking) with a job id — the orchestrator's
+     conversation stays free; it can dispatch more delegates or end its turn.
+  2. Creates a child session via `SessionManager.create(cwd, undefined, { parentSession })`.
      The child starts **empty** (no parent context leaks in) but its header records
      `parentSession`, so it appears in `/resume` as a descendant.
-  2. Spawns `pi --session <childFile> --model deepseek/deepseek-v4-flash --thinking off --mode json -p "<goal>" -t <tools> --no-skills`.
-  3. Parses JSONL events, returns the executor's final assistant text.
+  3. Spawns a background `pi --session <childFile> --model deepseek/deepseek-v4-flash --thinking off --mode json -p "<goal>" -t <tools> --no-skills`.
+  4. When the child finishes, the result is delivered as a `>> Delegation #N (status): <text>`
+     message via `pi.sendUserMessage(...)` — this **auto-wakes** the
+     orchestrator. No user prompt is needed.
+  5. The `>>` message is a plain user-role message — NOT interpreted by a skill, NOT requiring
+     a user prompt. Multiple results are batched into the orchestrator's next wake-up.
 - `--no-skills` on the executor prevents the `minmux` skill from recursively
   telling the executor not to use tools. Extensions stay enabled so
-  `pi-web-access` tools (`web_search`, `fetch_content`, …) remain available.
+  `pi-web-access` tools (`web_search`, `fetch_content`, ...) remain available.
 - The executor's tool allowlist excludes `delegate`, so it cannot recurse.
+
+## How parallelism works
+
+The orchestrator issues **multiple** `delegate` calls in one assistant turn.
+Each call returns immediately, and each child runs in its own background process.
+Results arrive as separate `>> Delegation #N (status):` messages, and Pi batches
+them into the orchestrator's next wake-up.
+
+This is the intended pattern for parallel work: describe two (or more) independent
+goals in separate delegate calls within the same turn. Do **not** try to synthesize
+in the same turn — end your turn after dispatching; you'll be woken when results arrive.
+
+## How result delivery works
+
+- Results are delivered via `pi.sendUserMessage(text)`, which is the standard
+  event-loop interface (not skill-interpreted). It **always triggers a turn**:
+  - If idle, a new turn starts automatically with the result in context.
+  - If streaming, use `pi.sendUserMessage(text, { deliverAs: "steer" })` to
+    queue the message into the current turn.
+- The `delivered` flag is set only after a successful sendUserMessage — no lost results.
+- On `agent_settled`, any undelivered results are retried.
+
+## Navigation
+
+When a delegate is running, the TUI footer shows **active** delegations only
+(completed ones disappear once delivered). Navigation via the `/mx` command:
+
+| Command | Action |
+|---------|--------|
+| `/mx` | Open conversations picker overlay (arrows to navigate, enter/right to open, left/esc to cancel) |
+| `/mx <N>` | Jump to delegation N's child session to inspect its transcript |
+| `/mx back` (or `/mx 0`) | Return to the parent session |
+
+`/d` is **deprecated/removed**. Use `/mx` instead.
+
+## Debug logging
+
+Set `MINMUX_DEBUG=1` in the environment to enable debug logging to
+`/tmp/minmux-debug.log`.
 
 ## Install
 
@@ -83,13 +140,13 @@ DeepSeek must be configured in `~/.pi/agent/models.json` and authenticated in
 
 ```
 pi-minmux/
-├── package.json
-├── README.md
-├── src/
-│   └── index.ts          # extension: registers the `delegate` tool
-└── skills/
-    └── minmux/
-        └── SKILL.md      # orchestrator-only behavior
++-- package.json
++-- README.md
++-- src/
+|   +-- index.ts          # extension: registers the `delegate` tool
++-- skills/
+    +-- minmux/
+        +-- SKILL.md      # orchestrator-only behavior
 ```
 
 ## License

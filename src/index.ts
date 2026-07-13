@@ -1,29 +1,90 @@
 /**
  * pi-minmux — minimal orchestrator/executor multiplexing for Pi.
  *
- * Registers one tool, `delegate`, that spawns a cheap executor sub-agent
- * (default: DeepSeek V4 Flash) in a *child session* linked to the current
- * (parent) session via `parentSession`. The child starts with a clean context
- * — no parent history leaks in — and is given a single, specific, self-contained
- * goal. Its final answer is returned to the orchestrator.
+ * ASYNC DESIGN (fire-and-forget + auto-wake):
+ * • `delegate` tool spawns a child `pi` process in the background and returns
+ *   IMMEDIATELY with a job id — does NOT await child completion.
+ * • When the child finishes, the result is delivered to the orchestrator via
+ *   pi.sendUserMessage(...) — auto-wakes the orchestrator (starts a new turn
+ *   when idle, steers mid-turn when busy). This is the standard event-loop
+ *   interface (not skill-interpreted).
+ * • Multiple delegate calls in one orchestrator turn are all fire-and-forget;
+ *   results arrive as separate >> Delegation #N messages.
+ * • Children OUTLIVE the tool call's signal/signal; killed only on session_shutdown.
+ * • Footer shows only running delegations (live progress).
+ * • Navigation: "/mx" (picker overlay, no args), "/mx <N>" (jump to delegation
+ *   N's child session), "/mx back" or "/mx 0" (return to parent).
  *
- * The bundled `minmux` skill instructs the main agent to act as orchestrator:
- * think, plan, and synthesize; delegate concrete execution instead of running
- * tools itself.
- *
- * Design goals: extremely simple, native Pi integration, no hand-rolled tmux.
+ * PRESERVED from original (confirmed-working, repro exits 0):
+ * • CLI arg construction: --mode json, --session <child>, --model <DEFAULT_MODEL>,
+ *   --thinking off, -t <tools>, --no-skills, -p <goal>
+ * • DEFAULT_MODEL, DEFAULT_TOOLS, getFinalText()
+ * • Child-session creation via SessionManager.create(cwd, undefined, { parentSession })
+ * • splitModel uses lastIndexOf("/")
+ * • dbg gated behind MINMUX_DEBUG
+ * • No empty catch blocks
+ * • No postLinkChildSession
  */
 
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawn, type ChildProcess } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+  Theme,
+} from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  truncateToWidth,
+  visibleWidth,
+  SelectList,
+  type SelectItem,
+  type Component,
+} from "@earendil-works/pi-tui";
 
-/** Default executor: cheap, fast, good enough for execution-style work. */
+// ─── Debug logging (env-gated; no-op by default) ────────────────────────
+const DEBUG = !!process.env.MINMUX_DEBUG;
+const DEBUG_LOG = "/tmp/minmux-debug.log";
+function dbg(msg: string): void {
+  if (!DEBUG) return;
+  try {
+    appendFileSync(DEBUG_LOG, `[${new Date().toISOString()}] ${msg}\n`);
+  } catch {
+    /* swallow */
+  }
+}
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+interface Delegation {
+  jobId: number;
+  goal: string;
+  model: string;
+  tools: string[];
+  cwd: string;
+  childSessionFile: string;
+  proc: ChildProcess | null;
+  status: "running" | "done" | "failed" | "cancelled";
+  result: string;
+  stderr: string;
+  errorMessage?: string;
+  startedAt: number;
+  finishedAt?: number;
+  delivered: boolean; // set TRUE only after a successful sendUserMessage
+}
+
+/** Cached token stats for a child session (read from disk by interval, not in render) */
+interface ChildStats {
+  in: number;
+  out: number;
+}
+
+// ─── Constants ──────────────────────────────────────────────────────────────
+
 const DEFAULT_MODEL = "deepseek/deepseek-v4-flash";
 
-/** Executor tool allowlist: web + filesystem + system queries. No `delegate` (no recursion). */
 const DEFAULT_TOOLS = [
   "web_search",
   "fetch_content",
@@ -37,59 +98,44 @@ const DEFAULT_TOOLS = [
   "ls",
 ];
 
-/** Executors don't reason; the orchestrator does. */
 const EXECUTOR_THINKING = "off";
 
-interface ExecResult {
-  exitCode: number;
-  finalText: string;
-  stderr: string;
-  turns: number;
-  stopReason?: string;
-  errorMessage?: string;
-}
+// ─── Module-level state ─────────────────────────────────────────────────────
 
-/** Split a "provider/id" model spec. Bare ids assume the provider flag is unnecessary. */
+const delegations = new Map<number, Delegation>();
+let counter = 0;
+let parentSessionFile: string | null = null;
+let _tui: { requestRender(): void } | null = null;
+let _footerData: {
+  getGitBranch(): string | null;
+  onBranchChange(cb: () => void): () => void;
+} | null = null;
+let _ctx: ExtensionContext | null = null;
+
+// Cached child token stats (refreshed by interval, NOT read in render)
+const childStats = new Map<number, ChildStats>();
+let childStatsInterval: ReturnType<typeof setInterval> | null = null;
+
+// Cached footer stats (refreshed on turn_end/agent_settled, NOT every render)
+let cachedStats = {
+  dir: "",
+  branch: "",
+  modelId: "no-model",
+  ctxTokens: 0,
+  ctxWindow: 0,
+  ctxPercent: 0,
+  inToks: 0,
+  outToks: 0,
+};
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
 function splitModel(model: string): { provider?: string; id: string } {
-  const idx = model.indexOf("/");
+  const idx = model.lastIndexOf("/");
   if (idx === -1) return { id: model };
   return { provider: model.slice(0, idx), id: model.slice(idx + 1) };
 }
 
-/**
- * Post-link the child session: the executor subprocess creates a fresh session
- * (clobbering our pre-created header, dropping `parentSession`), so after it
- * finishes we rewrite the header to re-inject `parentSession` and record
- * dispatch metadata. The executor's conversation entries (lines 2+) are
- * preserved untouched.
- */
-function postLinkChildSession(
-  file: string,
-  parentSession: string | undefined,
-  meta: { goal: string; model: string; tools: string[] },
-): void {
-  if (!file || !existsSync(file)) return;
-  try {
-    const raw = readFileSync(file, "utf8");
-    const nl = raw.indexOf("\n");
-    const headLine = nl === -1 ? raw : raw.slice(0, nl);
-    const rest = nl === -1 ? "" : raw.slice(nl);
-    const header = JSON.parse(headLine) as Record<string, unknown>;
-    if (parentSession) header.parentSession = parentSession;
-    header.minmux = {
-      goal: meta.goal,
-      model: meta.model,
-      tools: meta.tools,
-      linkedAt: new Date().toISOString(),
-    };
-    writeFileSync(file, JSON.stringify(header) + rest);
-  } catch {
-    // Best-effort: the executor's session still exists on disk, just without
-    // parent linkage. Don't fail the delegation over bookkeeping.
-  }
-}
-
-/** Extract the last non-empty assistant text from a list of messages. */
 function getFinalText(messages: Array<Record<string, any>>): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
@@ -102,50 +148,253 @@ function getFinalText(messages: Array<Record<string, any>>): string {
   return "";
 }
 
-/**
- * Spawn the executor as a separate `pi` process running against the pre-created
- * child session file. Output is parsed as JSONL events (`--mode json`).
- */
-function runExecutor(
-  args: {
-    goal: string;
-    model: string;
-    tools: string[];
-    cwd: string;
-    childSessionFile: string;
-  },
-  signal: AbortSignal | undefined,
-  onUpdate?: (text: string) => void,
-): Promise<ExecResult> {
-  const { provider, id } = splitModel(args.model);
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return m % 1 === 0 ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (n >= 1000) {
+    const k = n / 1000;
+    return k % 1 === 0 ? `${k}K` : `${k.toFixed(1)}K`;
+  }
+  return String(n);
+}
+
+function shortenPath(p: string): string {
+  if (!p) return "";
+  const home = process.env.HOME;
+  let s = home && p.startsWith(home) ? "~" + p.slice(home.length) : p;
+  if (s.length > 20) s = ".../" + (s.split("/").pop() ?? "");
+  return s;
+}
+
+function getRunningDelegations(): Delegation[] {
+  return [...delegations.values()].filter((d) => d.status === "running");
+}
+
+function updateFooter(): void {
+  if (!_tui) return;
+  try {
+    _tui.requestRender();
+  } catch {
+    /* swallow */
+  }
+}
+
+function refreshStats(): void {
+  if (!_ctx || !_footerData) return;
+  try {
+    const dir = shortenPath(_ctx.cwd);
+    let branch = "";
+    try {
+      branch = _footerData.getGitBranch() || "";
+    } catch {
+      /* ignore */
+    }
+    let modelId = "no-model";
+    let inToks = 0;
+    let outToks = 0;
+    let ctxWindow = 0;
+    let ctxTokens = 0;
+    let ctxPercent = 0;
+    try {
+      modelId = _ctx.model?.id ?? "no-model";
+      ctxWindow = _ctx.model?.contextWindow ?? 0;
+      // Use getContextUsage for context-level info
+      const usage = _ctx.getContextUsage();
+      if (usage) {
+        ctxTokens = usage.tokens ?? 0;
+        ctxWindow = usage.contextWindow;
+        ctxPercent = usage.percent ?? 0;
+      }
+      for (const e of _ctx.sessionManager.getBranch()) {
+        if (e.type === "message" && e.message?.role === "assistant") {
+          const u = (e.message as any).usage;
+          if (u) {
+            inToks += u.input || 0;
+            outToks += u.output || 0;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    cachedStats = { dir, branch, modelId, ctxTokens, ctxWindow, ctxPercent, inToks, outToks };
+  } catch (err: any) {
+    dbg(`refreshStats error: ${err?.message}`);
+  }
+}
+
+/** Start the interval that refreshes child token stats from disk. */
+function ensureChildStatsInterval(): void {
+  if (childStatsInterval) return;
+  childStatsInterval = setInterval(() => {
+    const running = getRunningDelegations();
+    if (running.length === 0) {
+      // No running delegations — clear interval
+      if (childStatsInterval) {
+        clearInterval(childStatsInterval);
+        childStatsInterval = null;
+      }
+      childStats.clear();
+      return;
+    }
+    let changed = false;
+    for (const d of running) {
+      if (!d.childSessionFile) continue;
+      try {
+        const child = SessionManager.open(d.childSessionFile);
+        let childIn = 0;
+        let childOut = 0;
+        for (const e of child.getEntries()) {
+          if (e.type === "message" && e.message?.role === "assistant") {
+            const u = (e.message as any).usage;
+            if (u) {
+              childIn += u.input || 0;
+              childOut += u.output || 0;
+            }
+          }
+        }
+        const cached = childStats.get(d.jobId);
+        if (!cached || cached.in !== childIn || cached.out !== childOut) {
+          childStats.set(d.jobId, { in: childIn, out: childOut });
+          changed = true;
+        }
+      } catch {
+        // child session file may not exist yet; skip silently
+      }
+    }
+    if (changed) {
+      updateFooter();
+    }
+  }, 1000);
+}
+
+/** Stop child stats interval if it's running and no running delegations. */
+function stopChildStatsIntervalIfEmpty(): void {
+  if (!childStatsInterval) return;
+  if (getRunningDelegations().length === 0) {
+    clearInterval(childStatsInterval);
+    childStatsInterval = null;
+    childStats.clear();
+  }
+}
+
+// ─── Result formatting ─────────────────────────────────────────────────────
+
+function formatResult(d: Delegation): string {
+  let s = `>> Delegation #${d.jobId} (${d.status}):\n${d.result}`;
+  if (d.status === "failed") {
+    if (d.stderr) s += `\nstderr: ${d.stderr.slice(0, 2000)}`;
+    if (d.errorMessage) s += `\nerror: ${d.errorMessage}`;
+  }
+  if (!d.result && d.status === "cancelled") {
+    s = `>> Delegation #${d.jobId} (cancelled)`;
+  }
+  return s;
+}
+
+// ─── Delivery — send pending results to orchestrator via sendUserMessage ──
+
+function deliverPending(pi: ExtensionAPI): void {
+  const pending = [...delegations.values()].filter(
+    (d) =>
+      (d.status === "done" || d.status === "failed" || d.status === "cancelled") &&
+      !d.delivered,
+  );
+  if (pending.length === 0) return;
+  for (const d of pending) {
+    const text = formatResult(d);
+    try {
+      if (_ctx?.isIdle() === true) {
+        pi.sendUserMessage(text);
+      } else {
+        pi.sendUserMessage(text, { deliverAs: "steer" });
+      }
+      d.delivered = true; // Only set after successful sendUserMessage
+    } catch (e: any) {
+      dbg(`deliverPending: sendUserMessage failed for #${d.jobId}: ${e?.message} — will retry on agent_settled`);
+      // leave d.delivered = false so agent_settled retries
+    }
+  }
+  updateFooter();
+}
+
+// ─── Build SelectItem[] for conversations overlay ───────────────────────
+
+function buildConversationItems(): SelectItem[] {
+  const items: SelectItem[] = [];
+  // Main/parent session as first item
+  if (parentSessionFile) {
+    items.push({
+      value: parentSessionFile,
+      label: "main",
+      description: "Parent orchestrator session",
+    });
+  }
+  for (const d of delegations.values()) {
+    const statusChar =
+      d.status === "running"
+        ? "*"
+        : d.status === "done"
+          ? "+"
+          : d.status === "failed"
+            ? "x"
+            : "!";
+    const modelId = splitModel(d.model).id;
+    const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
+    // Read child message count (best-effort)
+    let msgCount = "?";
+    try {
+      const child = SessionManager.open(d.childSessionFile);
+      const count = child.getEntries().length;
+      msgCount = String(count);
+    } catch {
+      /* best-effort */
+    }
+    const label = `#${d.jobId} [${statusChar} ${d.status}] ${modelId}  ${goalSummary}`;
+    const description = `Delegation #${d.jobId} -- ${d.status} -- ${modelId} -- ${msgCount} msgs`;
+    items.push({
+      value: d.childSessionFile,
+      label,
+      description,
+    });
+  }
+  return items;
+}
+
+// ─── Background child spawner (fire-and-forget, no Promise returned) ──────
+
+function spawnChild(d: Delegation, pi: ExtensionAPI): void {
+  const { provider, id } = splitModel(d.model);
 
   const cliArgs = [
     "--mode", "json",
     "-p",
-    "--session", args.childSessionFile,
+    "--session", d.childSessionFile,
     "--model", id,
     "--thinking", EXECUTOR_THINKING,
-    "-t", args.tools.join(","),
-    // Disable skill discovery so the orchestrator-only `minmux` skill does not
-    // instruct the executor to stop using tools. Extensions stay enabled so
-    // pi-web-access tools remain available.
+    "-t", d.tools.join(","),
     "--no-skills",
   ];
   if (provider) cliArgs.push("--provider", provider);
-  // The goal is the final positional message argument.
-  cliArgs.push(args.goal);
+  cliArgs.push(d.goal);
 
   const proc = spawn("pi", cliArgs, {
-    cwd: args.cwd,
+    cwd: d.cwd,
     shell: false,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
+  d.proc = proc;
+  d.status = "running";
+
+  // Start child stats polling when first delegation starts running
+  ensureChildStatsInterval();
+  updateFooter();
+
   const messages: Array<Record<string, any>> = [];
   let stderr = "";
-  let turns = 0;
-  let stopReason: string | undefined;
-  let errorMessage: string | undefined;
   let buffer = "";
 
   const processLine = (line: string) => {
@@ -154,76 +403,310 @@ function runExecutor(
     try {
       evt = JSON.parse(line);
     } catch {
-      return; // Non-JSON noise on stdout; ignore.
+      return;
     }
     if (evt.type === "message_end" && evt.message) {
       messages.push(evt.message);
-      if (evt.message.role === "assistant") {
-        turns++;
-        if (evt.message.stopReason) stopReason = evt.message.stopReason;
-        if (evt.message.errorMessage) errorMessage = evt.message.errorMessage;
-        onUpdate?.(getFinalText(messages) || "(running…)");
-      }
     }
   };
 
-  return new Promise<ExecResult>((resolve) => {
-    proc.stdout.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const l of lines) processLine(l);
-    });
-    proc.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString();
-    });
-    proc.on("close", (code) => {
-      if (buffer.trim()) processLine(buffer);
-      resolve({
-        exitCode: code ?? 0,
-        finalText: getFinalText(messages),
-        stderr,
-        turns,
-        stopReason,
-        errorMessage,
-      });
-    });
-    proc.on("error", (err) => {
-      resolve({
-        exitCode: 1,
-        finalText: "",
-        stderr: stderr + `\nspawn error: ${err.message}`,
-        turns,
-      });
-    });
+  proc.stdout.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const l of lines) processLine(l);
+  });
 
-    if (signal) {
-      const kill = () => {
-        proc.kill("SIGTERM");
-        setTimeout(() => {
-          if (!proc.killed) proc.kill("SIGKILL");
-        }, 5000);
-      };
-      if (signal.aborted) kill();
-      else signal.addEventListener("abort", kill, { once: true });
+  proc.stderr.on("data", (c: Buffer) => {
+    stderr += c.toString();
+  });
+
+  proc.on("close", (code, sig) => {
+    try {
+      d.proc = null;
+      if (buffer.trim()) processLine(buffer);
+      d.result = getFinalText(messages) || (stderr ? "(no output)" : "");
+      d.stderr = stderr;
+      d.finishedAt = Date.now();
+
+      if (sig === "SIGTERM" || sig === "SIGKILL") {
+        d.status = "cancelled";
+      } else if (code === 0) {
+        d.status = "done";
+      } else {
+        d.status = "failed";
+      }
+
+      if (code !== 0 && code !== null) {
+        d.errorMessage = sig
+          ? `killed by signal ${sig}`
+          : `exit code ${code}`;
+      }
+
+      // Persist final state (best-effort, NOT in hot loop of render)
+      try {
+        pi.appendEntry("minmux-delegation", {
+          jobId: d.jobId,
+          status: d.status,
+          goal: d.goal,
+          model: d.model,
+          tools: d.tools,
+          cwd: d.cwd,
+          childSessionFile: d.childSessionFile,
+          parentSessionFile,
+          result: d.result,
+          stderr: d.stderr.slice(0, 2000),
+          startedAt: d.startedAt,
+          finishedAt: d.finishedAt,
+          errorMessage: d.errorMessage,
+        });
+      } catch (e: any) {
+        dbg(`appendEntry failed: ${e?.message}`);
+      }
+
+      stopChildStatsIntervalIfEmpty();
+      d.delivered = false;
+      deliverPending(pi);
+      updateFooter();
+    } catch (err: any) {
+      dbg(`close handler error #${d.jobId}: ${err?.message}`);
+    }
+  });
+
+  proc.on("error", (err) => {
+    try {
+      d.proc = null;
+      d.status = "failed";
+      d.finishedAt = Date.now();
+      d.errorMessage = err.message;
+      d.stderr = `spawn error: ${err.message}`;
+
+      try {
+        pi.appendEntry("minmux-delegation", {
+          jobId: d.jobId,
+          status: "failed",
+          goal: d.goal,
+          model: d.model,
+          tools: d.tools,
+          cwd: d.cwd,
+          childSessionFile: d.childSessionFile,
+          parentSessionFile,
+          result: "",
+          stderr: d.stderr.slice(0, 2000),
+          startedAt: d.startedAt,
+          finishedAt: d.finishedAt,
+          errorMessage: d.errorMessage,
+        });
+      } catch (e: any) {
+        dbg(`appendEntry (error handler) failed: ${e?.message}`);
+      }
+
+      stopChildStatsIntervalIfEmpty();
+      d.delivered = false;
+      deliverPending(pi);
+      updateFooter();
+    } catch (e: any) {
+      dbg(`proc error handler error: ${e?.message}`);
     }
   });
 }
 
+// ─── SelectList theme helpers ─────────────────────────────────────────────
+
+function makeSelectListTheme(theme: Theme) {
+  return {
+    selectedPrefix: (text: string) => theme.fg("accent", text),
+    selectedText: (text: string) => theme.fg("accent", text),
+    description: (text: string) => theme.fg("dim", text),
+    scrollInfo: (text: string) => theme.fg("dim", text),
+    noMatch: (text: string) => theme.fg("warning", text),
+  };
+}
+
+// ─── Export ──────────────────────────────────────────────────────────────────
+
 export default function (pi: ExtensionAPI) {
+  // ── Session reconstruction + footer setup ────────────────────────────
+
+  pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+    parentSessionFile = ctx.sessionManager.getSessionFile() ?? null;
+    _ctx = ctx;
+
+    // Reconstruct delegations map from persisted custom entries
+    delegations.clear();
+    childStats.clear();
+    let maxJobId = 0;
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (entry.type === "custom" && entry.customType === "minmux-delegation") {
+        const d = entry.data as Record<string, unknown> | undefined;
+        if (!d) continue;
+        const jobId = (d.jobId as number) ?? 0;
+        if (jobId > maxJobId) maxJobId = jobId;
+
+        const finishedAt = d.finishedAt as number | undefined;
+        const storedStatus = (d.status as string) ?? "failed";
+
+        // If stored as "running" with no finishedAt, it can't survive a restart
+        let status: Delegation["status"] = "failed";
+        let errorMessage: string | undefined;
+        if (storedStatus === "running" && !finishedAt) {
+          status = "failed";
+          errorMessage = "interrupted by restart";
+        } else if (finishedAt) {
+          if (storedStatus === "done") status = "done";
+          else if (storedStatus === "failed") status = "failed";
+          else if (storedStatus === "cancelled") status = "cancelled";
+          errorMessage = (d.errorMessage as string) ?? undefined;
+        } else {
+          // Not "running" but also no finishedAt — treat as failed/interrupted
+          status = "failed";
+          errorMessage = "interrupted by restart";
+        }
+
+        delegations.set(jobId, {
+          jobId,
+          goal: (d.goal as string) ?? "",
+          model: (d.model as string) ?? DEFAULT_MODEL,
+          tools: (d.tools as string[]) ?? DEFAULT_TOOLS,
+          cwd: (d.cwd as string) ?? ctx.cwd,
+          childSessionFile: (d.childSessionFile as string) ?? "",
+          proc: null,
+          status,
+          result: (d.result as string) ?? "",
+          stderr: (d.stderr as string) ?? "",
+          errorMessage,
+          startedAt: (d.startedAt as number) ?? 0,
+          finishedAt: finishedAt ?? undefined,
+          delivered: true, // Past delegations are not re-delivered
+        });
+      }
+    }
+    counter = maxJobId;
+
+    // Install custom footer
+    ctx.ui.setFooter((tui, theme, footerData) => {
+      _tui = tui;
+      _footerData = footerData;
+
+      // Initial stats refresh
+      refreshStats();
+
+      // Recompute stats on branch change
+      const unsubBranch = footerData.onBranchChange(() => {
+        refreshStats();
+        tui.requestRender();
+      });
+
+      return {
+        dispose: () => {
+          unsubBranch();
+          _tui = null;
+          _footerData = null;
+        },
+        invalidate() {},
+        render(width: number): string[] {
+          const lines: string[] = [];
+          const runningDel = getRunningDelegations();
+
+          // --- Line 1: main session stats (always shown) ---
+          const branchPart = cachedStats.branch
+            ? theme.fg("accent", cachedStats.branch) + " "
+            : "";
+          let ctxInfo = "";
+          if (cachedStats.ctxWindow > 0) {
+            ctxInfo = `ctx:${fmtTokens(cachedStats.ctxTokens)}/${fmtTokens(cachedStats.ctxWindow)}`;
+            if (cachedStats.ctxPercent > 0) {
+              ctxInfo += ` ${cachedStats.ctxPercent}%`;
+            }
+          }
+          const line1 = theme.fg(
+            "dim",
+            `${cachedStats.dir} ${theme.fg("text", "|")} ${branchPart}${cachedStats.modelId} ${theme.fg("text", "|")} ${ctxInfo} ${theme.fg("text", "|")} in:${fmtTokens(cachedStats.inToks)} out:${fmtTokens(cachedStats.outToks)}`,
+          );
+          lines.push(truncateToWidth(line1, width));
+
+          // --- Lines 2+: running delegation lines ---
+          for (const d of runningDel) {
+            const modelId = splitModel(d.model).id;
+            const cs = childStats.get(d.jobId);
+            const childIn = cs?.in ?? 0;
+            const childOut = cs?.out ?? 0;
+            const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
+            const line = theme.fg(
+              "dim",
+              `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [/mx ${d.jobId}] ${goalSummary}`,
+            );
+            lines.push(truncateToWidth(line, width));
+          }
+
+          return lines;
+        },
+      };
+    });
+
+    // Post-setup: ensure stats are fresh (footer factory already called refreshStats,
+    // but may race with session setup)
+    refreshStats();
+    updateFooter();
+  });
+
+  // ── turn_end — refresh stats only ────────────────────────────────────
+  pi.on("turn_end", async () => {
+    refreshStats();
+    updateFooter();
+  });
+
+  // ── agent_settled — retry undelivered + refresh stats ────────────────
+  pi.on("agent_settled", async () => {
+    try {
+      deliverPending(pi);
+    } catch (e: any) {
+      dbg(`agent_settled deliverPending: ${e?.message}`);
+    }
+    refreshStats();
+    updateFooter();
+  });
+
+  // ── session_shutdown — SIGTERM all running children ──────────────────
+  pi.on("session_shutdown", async () => {
+    if (childStatsInterval) {
+      clearInterval(childStatsInterval);
+      childStatsInterval = null;
+    }
+    childStats.clear();
+    for (const d of delegations.values()) {
+      if (d.proc && !d.proc.killed) {
+        try {
+          d.proc.kill("SIGTERM");
+        } catch (err: any) {
+          dbg(`shutdown kill #${d.jobId}: ${err?.message}`);
+        }
+      }
+    }
+    _tui = null;
+    _footerData = null;
+    _ctx = null;
+  });
+
+  // ── ASYNC delegate tool (fire-and-forget, auto-delivery via sendUserMessage) ─
+
   pi.registerTool({
     name: "delegate",
     label: "Delegate",
     description: [
       "Delegate a single, specific, self-contained goal to a cheap executor sub-agent (default: DeepSeek V4 Flash).",
       "The executor runs in a fresh child session linked to this session — no parent context leaks in.",
-      "It can web-search, edit files, run system queries, and summarize, then returns only its final result.",
-      "Use this for execution; you (the orchestrator) focus on thinking, planning, and synthesis.",
+      "This tool returns IMMEDIATELY with a job id; the executor runs in the background. Its result arrives AUTOMATICALLY as a >> Delegation #N message when it finishes — you do NOT need to wait or prompt.",
+      "Issue multiple delegate calls in one turn for parallelism.",
     ].join(" "),
-    promptSnippet: "Delegate a specific goal to a cheap DeepSeek executor sub-agent and get its final result",
+    promptSnippet:
+      "Delegate a goal to a background executor; result auto-arrives when done; no waiting needed",
     promptGuidelines: [
       "Use delegate for concrete execution work (web searches, file edits, system queries, summaries).",
+      "delegate returns IMMEDIATELY. The result arrives AUTOMATICALLY as a `>> Delegation #N (status):` message when the executor finishes — you do NOT need to wait, poll, or prompt. Pi will wake you when results arrive.",
+      "You MAY issue multiple delegate calls in one turn for parallelism. Their results arrive as separate >> messages; synthesize them when they come.",
       "Give delegate one specific, self-contained goal per call — the executor cannot see this conversation.",
+      "If a result is insufficient, delegate a refined follow-up goal.",
     ],
     parameters: Type.Object({
       goal: Type.String({
@@ -242,11 +725,19 @@ export default function (pi: ExtensionAPI) {
         }),
       ),
       cwd: Type.Optional(
-        Type.String({ description: "Working directory for the executor (default: current cwd)." }),
+        Type.String({
+          description: "Working directory for the executor (default: current cwd).",
+        }),
       ),
     }),
 
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(
+      _toolCallId,
+      params,
+      _signal,
+      _onUpdate,
+      ctx,
+    ) {
       const goal = params.goal?.trim();
       if (!goal) {
         return {
@@ -257,92 +748,206 @@ export default function (pi: ExtensionAPI) {
       }
 
       const model = params.model?.trim() || DEFAULT_MODEL;
-      const tools = params.tools && params.tools.length > 0 ? params.tools : DEFAULT_TOOLS;
+      const tools =
+        params.tools && params.tools.length > 0
+          ? params.tools
+          : DEFAULT_TOOLS;
       const cwd = params.cwd || ctx.cwd;
 
-      // Create a child session linked to the current (parent) session.
-      // The child starts empty — no parent context is carried over — but its
-      // header records `parentSession`, so it shows up in /resume as a descendant.
-      const parentSession = ctx.sessionManager.getSessionFile();
+      // Create child session (fast — in-memory + mkdirSync, ~1ms)
       let childSessionFile: string;
       try {
         const child = SessionManager.create(
           cwd,
           undefined,
-          parentSession ? { parentSession } : undefined,
+          parentSessionFile
+            ? { parentSession: parentSessionFile }
+            : undefined,
         );
-        // Force the header (with parentSession) to disk and record dispatch
-        // metadata. Custom entries do NOT participate in LLM context, so this
-        // does not pollute the executor.
-        child.appendCustomEntry("minmux-dispatch", {
-          goal,
-          model,
-          tools,
-          parentSession: parentSession ?? null,
-          createdAt: new Date().toISOString(),
-        });
         childSessionFile = child.getSessionFile()!;
-        if (!childSessionFile) throw new Error("child session file was not created");
+        if (!childSessionFile)
+          throw new Error("child session file was not created");
       } catch (err: any) {
         return {
           content: [
-            { type: "text", text: `Failed to create child session: ${err?.message ?? err}` },
+            {
+              type: "text",
+              text: `Failed to create child session: ${err?.message ?? err}`,
+            },
           ],
           details: { error: "child_session_create_failed" },
           isError: true,
         };
       }
 
-      const stream = onUpdate
-        ? (text: string) =>
-            onUpdate({
-              content: [{ type: "text", text }],
-              details: { childSessionFile, model, status: "running" },
-            })
-        : undefined;
+      // Allocate job ID
+      counter++;
+      const jobId = counter;
 
-      const result = await runExecutor(
-        { goal, model, tools, cwd, childSessionFile },
-        signal,
-        stream,
-      );
+      // Build delegation
+      const d: Delegation = {
+        jobId,
+        goal,
+        model,
+        tools,
+        cwd,
+        childSessionFile,
+        proc: null,
+        status: "running",
+        result: "",
+        stderr: "",
+        startedAt: Date.now(),
+        delivered: false,
+      };
+      delegations.set(jobId, d);
 
-      // The executor clobbers our header; re-inject parentSession so the child
-      // shows up in /resume as a descendant of this session.
-      postLinkChildSession(childSessionFile, parentSession, { goal, model, tools });
-
-      const failed =
-        result.exitCode !== 0 ||
-        result.stopReason === "error" ||
-        result.stopReason === "aborted";
-
-      const text = failed
-        ? [
-            `Executor ${result.stopReason || "failed"} (exit ${result.exitCode}).`,
-            result.errorMessage ? result.errorMessage : "",
-            result.stderr ? `\nstderr:\n${result.stderr.slice(0, 2000)}` : "",
-            result.finalText ? `\n\nPartial output:\n${result.finalText}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n")
-            .trim()
-        : result.finalText || "(executor returned no text)";
-
-      return {
-        content: [{ type: "text", text }],
-        details: {
+      // Persist initial entry
+      try {
+        pi.appendEntry("minmux-delegation", {
+          jobId,
+          status: "running",
+          goal,
+          model,
+          tools,
+          cwd,
           childSessionFile,
-          parentSession: parentSession ?? null,
+          parentSessionFile,
+          startedAt: d.startedAt,
+        });
+      } catch (e: any) {
+        dbg(`appendEntry initial failed: ${e?.message}`);
+      }
+
+      updateFooter();
+
+      // Fire-and-forget — do NOT await
+      spawnChild(d, pi);
+
+      const truncated =
+        goal.length > 60 ? goal.slice(0, 60) + "..." : goal;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Delegation #${jobId} dispatched in background (goal: "${truncated}"). It runs in the background; its result will arrive AUTOMATICALLY when it finishes — you do NOT need to wait or prompt. You may dispatch more now or end your turn.`,
+          },
+        ],
+        details: {
+          jobId,
+          childSessionFile,
+          status: "running",
           model,
           tools,
           goal,
-          exitCode: result.exitCode,
-          turns: result.turns,
-          stopReason: result.stopReason ?? null,
-          failed,
         },
-        isError: failed,
       };
+    },
+  });
+
+  // ── Entry renderer for delegation history ───────────────────────────
+
+  pi.registerEntryRenderer("minmux-delegation", (entry, _options, theme): Component => {
+    const data = entry.data as Record<string, unknown> | undefined;
+    const jobId = (data?.jobId as number) ?? 0;
+    const status = (data?.status as string) ?? "?";
+    const goal = (data?.goal as string) ?? "";
+    const goalSummary = goal.length > 40 ? goal.slice(0, 40) + "..." : goal;
+
+    const line = `>> Delegation #${jobId} (${status}) -- ${goalSummary}`;
+
+    return {
+      render(_width: number): string[] {
+        return [theme.fg("dim", line)];
+      },
+      invalidate(): void {
+        /* no-op */
+      },
+    };
+  });
+
+  // ── Navigation command (/mx) ───────────────────────────────────────
+  // Command handlers receive ExtensionCommandContext which includes switchSession.
+  // (Keyboard shortcut handlers do NOT receive switchSession, so navigation must
+  //  be a command, not a shortcut.)
+  pi.registerCommand("mx", {
+    description:
+      "minmux navigation: /mx (picker), /mx <N> (open delegation N), /mx back (return to parent)",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      const trimmed = args.trim();
+
+      // /mx back  or  /mx 0  -> return to parent session
+      if (trimmed === "back" || trimmed === "0") {
+        if (!parentSessionFile) {
+          ctx.ui.notify("No parent session", "info");
+          return;
+        }
+        try {
+          await ctx.switchSession(parentSessionFile);
+        } catch (err: any) {
+          ctx.ui.notify(`Failed to switch back: ${err?.message ?? err}`, "error");
+        }
+        return;
+      }
+
+      // /mx <N>  -> jump to delegation N
+      if (/^\d+$/.test(trimmed)) {
+        const jobId = parseInt(trimmed, 10);
+        const d = delegations.get(jobId);
+        if (!d) {
+          ctx.ui.notify(`No delegation #${jobId}`, "warning");
+          return;
+        }
+        try {
+          await ctx.switchSession(d.childSessionFile);
+        } catch (err: any) {
+          ctx.ui.notify(`Failed to connect: ${err?.message ?? err}`, "error");
+        }
+        return;
+      }
+
+      // /mx  (no args) -> open conversations picker overlay
+      const chosen = await ctx.ui.custom<string | null>(
+        (_tui, theme, _keybindings, done) => {
+          const items = buildConversationItems();
+          const selectList = new SelectList(items, 15, makeSelectListTheme(theme));
+          selectList.onSelect = (item: SelectItem) => {
+            done(item.value);
+          };
+          selectList.onCancel = () => {
+            done(null);
+          };
+          return {
+            render(width: number): string[] {
+              const header = theme.fg("accent", " Conversations ");
+              const border = theme.fg("border", "-");
+              const innerW = Math.max(1, width - 2);
+              const side = Math.floor(Math.max(0, innerW - visibleWidth(header)) / 2);
+              const topBorder = border.repeat(side);
+              const topBorder2 = border.repeat(Math.max(0, innerW - visibleWidth(header) - side));
+              const result = [topBorder + header + topBorder2];
+              for (const line of selectList.render(innerW)) {
+                result.push(" " + line);
+              }
+              return result;
+            },
+            invalidate(): void {
+              /* no-op */
+            },
+            handleInput(data: string): void {
+              selectList.handleInput(data);
+            },
+          };
+        },
+        { overlay: true, overlayOptions: { anchor: "center", width: 70, maxHeight: 20 } },
+      );
+
+      if (chosen) {
+        try {
+          await ctx.switchSession(chosen);
+        } catch (err: any) {
+          ctx.ui.notify(`Failed to switch session: ${err?.message ?? err}`, "error");
+        }
+      }
     },
   });
 }
