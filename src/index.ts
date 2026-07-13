@@ -45,6 +45,8 @@ import type { Delegation } from "./types";
 import type { ChildStats } from "./types";
 import { DEFAULT_MODEL, DEFAULT_TOOLS, EXECUTOR_THINKING } from "./constants";
 import { dbg, splitModel, getFinalText, fmtTokens, shortenPath, formatResult } from "./util";
+import { spawnChild } from "./child";
+import { deliverPending } from "./delivery";
 import {
   getDelegations,
   getDelegation,
@@ -113,11 +115,7 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
   }
 }
 
-// ─── Helpers (imported from util.ts) ─────────────────────────────────────
 
-function updateFooter(): void {
-  requestRender();
-}
 
 function refreshStats(): void {
   const ctx = getCtx();
@@ -165,91 +163,6 @@ function refreshStats(): void {
   }
 }
 
-/** Start the interval that refreshes child token stats from disk. */
-function ensureChildStatsInterval(): void {
-  if (getChildStatsInterval()) return;
-  const si = setInterval(() => {
-    const running = getRunningDelegations();
-    if (running.length === 0) {
-      // No running delegations — clear interval
-      const existing = getChildStatsInterval();
-      if (existing) {
-        clearInterval(existing);
-        setChildStatsInterval(null);
-      }
-      clearChildStats();
-      return;
-    }
-    let changed = false;
-    for (const d of running) {
-      if (!d.childSessionFile) continue;
-      try {
-        const child = SessionManager.open(d.childSessionFile);
-        let childIn = 0;
-        let childOut = 0;
-        for (const e of child.getEntries()) {
-          if (e.type === "message" && e.message?.role === "assistant") {
-            const u = (e.message as any).usage;
-            if (u) {
-              childIn += u.input || 0;
-              childOut += u.output || 0;
-            }
-          }
-        }
-        const cached = getChildStat(d.jobId);
-        if (!cached || cached.in !== childIn || cached.out !== childOut) {
-          setChildStat(d.jobId, { in: childIn, out: childOut });
-          changed = true;
-        }
-      } catch {
-        // child session file may not exist yet; skip silently
-      }
-    }
-    if (changed) {
-      updateFooter();
-    }
-  }, 1000);
-  setChildStatsInterval(si);
-}
-
-/** Stop child stats interval if it's running and no running delegations. */
-function stopChildStatsIntervalIfEmpty(): void {
-  const si = getChildStatsInterval();
-  if (!si) return;
-  if (getRunningDelegations().length === 0) {
-    clearInterval(si);
-    setChildStatsInterval(null);
-    clearChildStats();
-  }
-}
-
-// ─── Delivery — send pending results to orchestrator via sendUserMessage ──
-
-function deliverPending(pi: ExtensionAPI): void {
-  const pending = getAllDelegations().filter(
-    (d) =>
-      (d.status === "done" || d.status === "failed" || d.status === "cancelled") &&
-      !d.delivered,
-  );
-  if (pending.length === 0) return;
-  for (const d of pending) {
-    const text = formatResult(d);
-    try {
-      const ctx = getCtx();
-      if (ctx?.isIdle() === true) {
-        pi.sendUserMessage(text);
-      } else {
-        pi.sendUserMessage(text, { deliverAs: "steer" });
-      }
-      d.delivered = true; // Only set after successful sendUserMessage
-    } catch (e: any) {
-      dbg(`deliverPending: sendUserMessage failed for #${d.jobId}: ${e?.message} — will retry on agent_settled`);
-      // leave d.delivered = false so agent_settled retries
-    }
-  }
-  updateFooter();
-}
-
 // ─── Build SelectItem[] for conversations overlay ───────────────────────
 
 function buildConversationItems(): SelectItem[] {
@@ -292,154 +205,6 @@ function buildConversationItems(): SelectItem[] {
     });
   }
   return items;
-}
-
-// ─── Background child spawner (fire-and-forget, no Promise returned) ──────
-
-function spawnChild(d: Delegation, pi: ExtensionAPI): void {
-  const { provider, id } = splitModel(d.model);
-
-  const cliArgs = [
-    "--mode", "json",
-    "-p",
-    "--session", d.childSessionFile,
-    "--model", id,
-    "--thinking", EXECUTOR_THINKING,
-    "-t", d.tools.join(","),
-    "--no-skills",
-  ];
-  if (provider) cliArgs.push("--provider", provider);
-  cliArgs.push(d.goal);
-
-  const proc = spawn("pi", cliArgs, {
-    cwd: d.cwd,
-    shell: false,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  d.proc = proc;
-  d.status = "running";
-
-  // Start child stats polling when first delegation starts running
-  ensureChildStatsInterval();
-  updateFooter();
-
-  const messages: Array<Record<string, any>> = [];
-  let stderr = "";
-  let buffer = "";
-
-  const processLine = (line: string) => {
-    if (!line.trim()) return;
-    let evt: Record<string, any>;
-    try {
-      evt = JSON.parse(line);
-    } catch {
-      return;
-    }
-    if (evt.type === "message_end" && evt.message) {
-      messages.push(evt.message);
-    }
-  };
-
-  proc.stdout.on("data", (chunk: Buffer) => {
-    buffer += chunk.toString();
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const l of lines) processLine(l);
-  });
-
-  proc.stderr.on("data", (c: Buffer) => {
-    stderr += c.toString();
-  });
-
-  proc.on("close", (code, sig) => {
-    try {
-      d.proc = null;
-      if (buffer.trim()) processLine(buffer);
-      d.result = getFinalText(messages) || (stderr ? "(no output)" : "");
-      d.stderr = stderr;
-      d.finishedAt = Date.now();
-
-      if (sig === "SIGTERM" || sig === "SIGKILL") {
-        d.status = "cancelled";
-      } else if (code === 0) {
-        d.status = "done";
-      } else {
-        d.status = "failed";
-      }
-
-      if (code !== 0 && code !== null) {
-        d.errorMessage = sig
-          ? `killed by signal ${sig}`
-          : `exit code ${code}`;
-      }
-
-      // Persist final state (best-effort, NOT in hot loop of render)
-      try {
-        pi.appendEntry("minmux-delegation", {
-          jobId: d.jobId,
-          status: d.status,
-          goal: d.goal,
-          model: d.model,
-          tools: d.tools,
-          cwd: d.cwd,
-          childSessionFile: d.childSessionFile,
-          parentSessionFile: getParentSessionFile(),
-          result: d.result,
-          stderr: d.stderr.slice(0, 2000),
-          startedAt: d.startedAt,
-          finishedAt: d.finishedAt,
-          errorMessage: d.errorMessage,
-        });
-      } catch (e: any) {
-        dbg(`appendEntry failed: ${e?.message}`);
-      }
-
-      stopChildStatsIntervalIfEmpty();
-      d.delivered = false;
-      deliverPending(pi);
-      updateFooter();
-    } catch (err: any) {
-      dbg(`close handler error #${d.jobId}: ${err?.message}`);
-    }
-  });
-
-  proc.on("error", (err) => {
-    try {
-      d.proc = null;
-      d.status = "failed";
-      d.finishedAt = Date.now();
-      d.errorMessage = err.message;
-      d.stderr = `spawn error: ${err.message}`;
-
-      try {
-        pi.appendEntry("minmux-delegation", {
-          jobId: d.jobId,
-          status: "failed",
-          goal: d.goal,
-          model: d.model,
-          tools: d.tools,
-          cwd: d.cwd,
-          childSessionFile: d.childSessionFile,
-          parentSessionFile: getParentSessionFile(),
-          result: "",
-          stderr: d.stderr.slice(0, 2000),
-          startedAt: d.startedAt,
-          finishedAt: d.finishedAt,
-          errorMessage: d.errorMessage,
-        });
-      } catch (e: any) {
-        dbg(`appendEntry (error handler) failed: ${e?.message}`);
-      }
-
-      stopChildStatsIntervalIfEmpty();
-      d.delivered = false;
-      deliverPending(pi);
-      updateFooter();
-    } catch (e: any) {
-      dbg(`proc error handler error: ${e?.message}`);
-    }
-  });
 }
 
 // ─── SelectList theme helpers ─────────────────────────────────────────────
@@ -579,13 +344,13 @@ export default function (pi: ExtensionAPI) {
     // Post-setup: ensure stats are fresh (footer factory already called refreshStats,
     // but may race with session setup)
     refreshStats();
-    updateFooter();
+    requestRender();
   });
 
   // ── turn_end — refresh stats only ────────────────────────────────────
   pi.on("turn_end", async () => {
     refreshStats();
-    updateFooter();
+    requestRender();
   });
 
   // ── agent_settled — retry undelivered + refresh stats ────────────────
@@ -596,7 +361,7 @@ export default function (pi: ExtensionAPI) {
       dbg(`agent_settled deliverPending: ${e?.message}`);
     }
     refreshStats();
-    updateFooter();
+    requestRender();
   });
 
   // ── session_shutdown — SIGTERM all running children ──────────────────
@@ -750,7 +515,7 @@ export default function (pi: ExtensionAPI) {
         dbg(`appendEntry initial failed: ${e?.message}`);
       }
 
-      updateFooter();
+      requestRender();
 
       // Fire-and-forget — do NOT await
       spawnChild(d, pi);

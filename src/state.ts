@@ -7,8 +7,10 @@
  * @module
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Delegation, ChildStats } from "./types";
+import { dbg } from "./util";
 
 /** Shape of the TUI object passed to footer factories. */
 interface TuiRef {
@@ -180,6 +182,66 @@ export function getCachedStats(): DisplayStats {
 
 export function setCachedStats(s: DisplayStats): void {
   _cachedStats = s;
+}
+
+// ─── Interval management ───────────────────────────────────────────────────
+
+/** Start the interval that refreshes child token stats from disk. */
+export function ensureChildStatsInterval(): void {
+  if (getChildStatsInterval()) return;
+  const si = setInterval(() => {
+    const running = getRunningDelegations();
+    if (running.length === 0) {
+      // No running delegations — clear interval
+      const existing = getChildStatsInterval();
+      if (existing) {
+        clearInterval(existing);
+        setChildStatsInterval(null);
+      }
+      clearChildStats();
+      return;
+    }
+    let changed = false;
+    for (const d of running) {
+      if (!d.childSessionFile) continue;
+      try {
+        const child = SessionManager.open(d.childSessionFile);
+        let childIn = 0;
+        let childOut = 0;
+        for (const e of child.getEntries()) {
+          if (e.type === "message" && e.message?.role === "assistant") {
+            const u = (e.message as any).usage;
+            if (u) {
+              childIn += u.input || 0;
+              childOut += u.output || 0;
+            }
+          }
+        }
+        const cached = getChildStat(d.jobId);
+        if (!cached || cached.in !== childIn || cached.out !== childOut) {
+          setChildStat(d.jobId, { in: childIn, out: childOut });
+          changed = true;
+        }
+      } catch {
+        // child session file may not exist yet; skip silently
+      }
+    }
+    if (changed) {
+      requestRender();
+    }
+  }, 1000);
+  setChildStatsInterval(si);
+}
+
+/** Stop child stats interval if it's running and no running delegations. */
+export function stopChildStatsIntervalIfEmpty(): void {
+  const si = getChildStatsInterval();
+  if (!si) return;
+  if (getRunningDelegations().length === 0) {
+    clearInterval(si);
+    setChildStatsInterval(null);
+    clearChildStats();
+  }
 }
 
 // ─── Expose the stats shape for type reuse ──────────────────────────────────
