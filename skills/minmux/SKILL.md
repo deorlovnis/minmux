@@ -34,7 +34,8 @@ You are the **orchestrator**. Your job is to *think*, decompose, plan, and synth
 - The jobId (e.g. #16) is the **identity** shown in the transcript/overlay; the shift+ key is by recency position (1=newest), NOT the jobId.
 - Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the window (exit pi) when done.
 - `/d` and `/mx` are removed/deprecated. Use the keyboard shortcuts instead.
-- Pi must be run inside tmux for delegation inspection.
+- **Inside tmux:** `shift+N` opens delegation #N in a new tmux window in the current session.
+- **Outside tmux:** `shift+N` creates a detached tmux session `mx-<N>` and prints `tmux attach -t mx-<N>` to attach from another terminal.
 - The human user controls navigation; this is informational for you.
 - **Tradeoff:** shift+digit sends a symbol (!@#$%^&*()), so typing those symbols in the editor triggers navigation instead of inserting the character. Paste or use the list overlay to insert them.
 

@@ -40,10 +40,6 @@ import {
  * @returns true if the window was opened/focused; false otherwise
  */
 function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
-  if (!process.env.TMUX) {
-    ctx.ui.notify("Run pi inside tmux to inspect delegations", "warning");
-    return false;
-  }
   if (d.status === "running") {
     ctx.ui.notify(`Delegation #${d.jobId} still running; wait for it to finish`, "info");
     return false;
@@ -53,25 +49,42 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
     return false;
   }
   const label = `mx-${d.jobId}`;
-  // Focus existing window if already open
-  try {
-    const r = spawnSync("tmux", ["select-window", "-t", label], { stdio: "ignore" });
-    if (r.status === 0) return true;
-  } catch (err: any) {
-    dbg(`inspectInTmux select-window #${d.jobId}: ${err?.message ?? err}`);
+
+  // Path A: pi is inside tmux -> open a new window in the current session
+  if (process.env.TMUX) {
+    try {
+      const r = spawnSync("tmux", ["select-window", "-t", label], { stdio: "ignore" });
+      if (r.status === 0) return true;
+    } catch (err: any) {
+      dbg(`inspectInTmux select-window #${d.jobId}: ${err?.message ?? err}`);
+    }
+    try {
+      const proc = spawn("tmux", ["new-window", "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile], { stdio: "ignore", detached: true });
+      proc.unref();
+      return true;
+    } catch (err: any) {
+      dbg(`inspectInTmux new-window #${d.jobId}: ${err?.message ?? err}`);
+      ctx.ui.notify(`Failed to open tmux window: ${err?.message ?? err}`, "error");
+      return false;
+    }
   }
-  // Open a new tmux window running pi on the child session
+
+  // Path B: pi is NOT inside tmux -> create a detached tmux session + tell the user how to attach
   try {
-    const proc = spawn(
-      "tmux",
-      ["new-window", "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile],
-      { stdio: "ignore", detached: true },
-    );
-    proc.unref();
+    const r = spawnSync("tmux", ["new-session", "-d", "-s", label, "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile], { stdio: "ignore" });
+    if (r.status !== 0) {
+      // maybe the session already exists
+      const h = spawnSync("tmux", ["has-session", "-t", label], { stdio: "ignore" });
+      if (h.status !== 0) {
+        ctx.ui.notify("tmux not available. Install tmux, or run pi inside tmux (tmux new -s pi; pi).", "warning");
+        return false;
+      }
+    }
+    ctx.ui.notify(`Opened delegation #${d.jobId} in tmux session ${label}. Attach in another terminal: tmux attach -t ${label}`, "info");
     return true;
   } catch (err: any) {
-    dbg(`inspectInTmux new-window #${d.jobId}: ${err?.message ?? err}`);
-    ctx.ui.notify(`Failed to open tmux window: ${err?.message ?? err}`, "error");
+    dbg(`inspectInTmux new-session #${d.jobId}: ${err?.message ?? err}`);
+    ctx.ui.notify("tmux not available. Install tmux, or run pi inside tmux (tmux new -s pi; pi).", "warning");
     return false;
   }
 }

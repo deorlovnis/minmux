@@ -76,7 +76,8 @@ in the same turn — end your turn after dispatching; you'll be woken when resul
 
 ## Navigation
 
-Pi must be run **inside tmux** for delegation inspection.
+- **Inside tmux:** `shift+N` opens delegation #N in a new tmux window in the current session.
+- **Outside tmux:** `shift+N` creates a detached tmux session `mx-<N>` and prints `tmux attach -t mx-<N>` to attach from another terminal.
 
 When a delegate is running, the TUI footer shows **active** delegations only
 (completed ones disappear once delivered). Navigation via keyboard shortcuts:
