@@ -29,10 +29,11 @@ You are the **orchestrator**. Your job is to *think*, decompose, plan, and synth
 
 ## Footer & Navigation (informational)
 - The TUI footer shows only **running** (active) delegations. Completed delegations disappear once their result is delivered.
-- `/mx` opens a conversations picker overlay (arrows to navigate, enter/right to open the selected session, left/esc to cancel).
-- `/mx <N>` jumps directly to delegation N's child session to inspect its transcript.
-- `/mx back` (or `/mx 0`) returns to the parent session.
-- `/d` is deprecated/removed. Use `/mx` instead.
+- `alt+1`..`alt+9`: open delegation #N's session in a new tmux window (interactive pi on that child session).
+- `alt+0`: list all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels.
+- Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the window (exit pi) when done.
+- `/d` and `/mx` are removed/deprecated. Use the keyboard shortcuts instead.
+- Pi must be run inside tmux for delegation inspection.
 - The human user controls navigation; this is informational for you.
 
 ## When NOT to use this skill

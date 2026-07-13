@@ -12,8 +12,7 @@
  *   results arrive as separate >> Delegation #N messages.
  * • Children OUTLIVE the tool call's signal/signal; killed only on session_shutdown.
  * • Footer shows only running delegations (live progress).
- * • Navigation: "/mx" (picker overlay, no args), "/mx <N>" (jump to delegation
- *   N's child session), "/mx back" or "/mx 0" (return to parent).
+ * • Navigation: alt+0 (list overlay), alt+1..alt+9 (direct open in tmux window).
  *
  * PRESERVED from original (confirmed-working, repro exits 0):
  * • CLI arg construction: --mode json, --session <child>, --model <DEFAULT_MODEL>,
@@ -26,11 +25,10 @@
  * • No postLinkChildSession
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import type {
   ExtensionAPI,
-  ExtensionCommandContext,
   ExtensionContext,
   Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -127,6 +125,45 @@ let cachedStats = {
   inToks: 0,
   outToks: 0,
 };
+
+// ─── Tmux inspection helper ─────────────────────────────────────────────────
+
+function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
+  if (!process.env.TMUX) {
+    ctx.ui.notify("Run pi inside tmux to inspect delegations", "warning");
+    return false;
+  }
+  if (d.status === "running") {
+    ctx.ui.notify(`Delegation #${d.jobId} still running; wait for it to finish`, "info");
+    return false;
+  }
+  if (!d.childSessionFile) {
+    ctx.ui.notify(`Delegation #${d.jobId} has no session file`, "info");
+    return false;
+  }
+  const label = `mx-${d.jobId}`;
+  // Focus existing window if already open
+  try {
+    const r = spawnSync("tmux", ["select-window", "-t", label], { stdio: "ignore" });
+    if (r.status === 0) return true;
+  } catch (err: any) {
+    dbg(`inspectInTmux select-window #${d.jobId}: ${err?.message ?? err}`);
+  }
+  // Open a new tmux window running pi on the child session
+  try {
+    const proc = spawn(
+      "tmux",
+      ["new-window", "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile],
+      { stdio: "ignore", detached: true },
+    );
+    proc.unref();
+    return true;
+  } catch (err: any) {
+    dbg(`inspectInTmux new-window #${d.jobId}: ${err?.message ?? err}`);
+    ctx.ui.notify(`Failed to open tmux window: ${err?.message ?? err}`, "error");
+    return false;
+  }
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -634,7 +671,7 @@ export default function (pi: ExtensionAPI) {
             const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
             const line = theme.fg(
               "dim",
-              `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [/mx ${d.jobId}] ${goalSummary}`,
+              `  #${d.jobId} ${modelId} in:${fmtTokens(childIn)} out:${fmtTokens(childOut)} [alt+${d.jobId}] ${goalSummary}`,
             );
             lines.push(truncateToWidth(line, width));
           }
@@ -865,47 +902,33 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  // ── Navigation command (/mx) ───────────────────────────────────────
-  // Command handlers receive ExtensionCommandContext which includes switchSession.
-  // (Keyboard shortcut handlers do NOT receive switchSession, so navigation must
-  //  be a command, not a shortcut.)
-  pi.registerCommand("mx", {
-    description:
-      "minmux navigation: /mx (picker), /mx <N> (open delegation N), /mx back (return to parent)",
-    handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const trimmed = args.trim();
+  // ── Keyboard shortcuts for tmux-based navigation ──────────────────────
+  // alt+1..alt+9 open delegation N in a new tmux window
+  // alt+0 opens a selectable list overlay
 
-      // /mx back  or  /mx 0  -> return to parent session
-      if (trimmed === "back" || trimmed === "0") {
-        if (!parentSessionFile) {
-          ctx.ui.notify("No parent session", "info");
-          return;
-        }
-        try {
-          await ctx.switchSession(parentSessionFile);
-        } catch (err: any) {
-          ctx.ui.notify(`Failed to switch back: ${err?.message ?? err}`, "error");
-        }
-        return;
-      }
-
-      // /mx <N>  -> jump to delegation N
-      if (/^\d+$/.test(trimmed)) {
-        const jobId = parseInt(trimmed, 10);
+  const altDigits: Array<"alt+1" | "alt+2" | "alt+3" | "alt+4" | "alt+5" | "alt+6" | "alt+7" | "alt+8" | "alt+9"> = [
+    "alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9",
+  ];
+  for (let i = 0; i < altDigits.length; i++) {
+    const key = altDigits[i]!;
+    const jobId = i + 1;
+    pi.registerShortcut(key, {
+      description: `Open delegation #${jobId} in a new tmux window`,
+      handler: async (ctx: ExtensionContext) => {
         const d = delegations.get(jobId);
         if (!d) {
-          ctx.ui.notify(`No delegation #${jobId}`, "warning");
+          ctx.ui.notify(`No delegation #${jobId}`, "info");
           return;
         }
-        try {
-          await ctx.switchSession(d.childSessionFile);
-        } catch (err: any) {
-          ctx.ui.notify(`Failed to connect: ${err?.message ?? err}`, "error");
-        }
-        return;
-      }
+        inspectInTmux(d, ctx);
+      },
+    });
+  }
 
-      // /mx  (no args) -> open conversations picker overlay
+  // alt+0 opens a selectable list overlay of all delegations
+  pi.registerShortcut("alt+0", {
+    description: "List all delegations and open one in tmux",
+    handler: async (ctx: ExtensionContext) => {
       const chosen = await ctx.ui.custom<string | null>(
         (_tui, theme, _keybindings, done) => {
           const items = buildConversationItems();
@@ -918,7 +941,7 @@ export default function (pi: ExtensionAPI) {
           };
           return {
             render(width: number): string[] {
-              const header = theme.fg("accent", " Conversations ");
+              const header = theme.fg("accent", " Delegations ");
               const border = theme.fg("border", "-");
               const innerW = Math.max(1, width - 2);
               const side = Math.floor(Math.max(0, innerW - visibleWidth(header)) / 2);
@@ -928,6 +951,7 @@ export default function (pi: ExtensionAPI) {
               for (const line of selectList.render(innerW)) {
                 result.push(" " + line);
               }
+              result.push(theme.fg("dim", " up/down move * enter/right open in tmux * left/esc cancel"));
               return result;
             },
             invalidate(): void {
@@ -938,16 +962,20 @@ export default function (pi: ExtensionAPI) {
             },
           };
         },
-        { overlay: true, overlayOptions: { anchor: "center", width: 70, maxHeight: 20 } },
+        { overlay: true, overlayOptions: { anchor: "center", width: 72, maxHeight: 22 } },
       );
-
-      if (chosen) {
-        try {
-          await ctx.switchSession(chosen);
-        } catch (err: any) {
-          ctx.ui.notify(`Failed to switch session: ${err?.message ?? err}`, "error");
+      if (!chosen) return;
+      if (parentSessionFile && chosen === parentSessionFile) {
+        ctx.ui.notify("Main session is already open", "info");
+        return;
+      }
+      for (const d of delegations.values()) {
+        if (d.childSessionFile === chosen) {
+          inspectInTmux(d, ctx);
+          return;
         }
       }
+      ctx.ui.notify("That session is no longer available", "info");
     },
   });
 }

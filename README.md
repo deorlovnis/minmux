@@ -76,16 +76,20 @@ in the same turn — end your turn after dispatching; you'll be woken when resul
 
 ## Navigation
 
+Pi must be run **inside tmux** for delegation inspection.
+
 When a delegate is running, the TUI footer shows **active** delegations only
-(completed ones disappear once delivered). Navigation via the `/mx` command:
+(completed ones disappear once delivered). Navigation via keyboard shortcuts:
 
-| Command | Action |
-|---------|--------|
-| `/mx` | Open conversations picker overlay (arrows to navigate, enter/right to open, left/esc to cancel) |
-| `/mx <N>` | Jump to delegation N's child session to inspect its transcript |
-| `/mx back` (or `/mx 0`) | Return to the parent session |
+| Shortcut | Action |
+|----------|--------|
+| `alt+1` .. `alt+9` | Open delegation #N's session in a new tmux window (interactive pi on that child session) |
+| `alt+0` | List all delegations with short info; up/down move, enter/right opens in tmux, left/esc cancels |
 
-`/d` is **deprecated/removed**. Use `/mx` instead.
+Navigate tmux windows with tmux's own keys (e.g. prefix + number); close the
+window (exit pi) when done inspecting.
+
+`/d` and `/mx` are **removed/deprecated**. Use the keyboard shortcuts instead.
 
 ## Debug logging
 
@@ -113,6 +117,9 @@ pi -e /absolute/path/to/pi-minmux
 ```
 
 Then restart Pi so the extension and skill load.
+
+> **Note:** The extension uses `tmux` for delegation inspection. Run Pi inside
+> tmux to use `alt+0` / `alt+1..alt+9` shortcuts.
 
 ## Configure
 
