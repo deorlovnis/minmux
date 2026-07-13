@@ -45,34 +45,34 @@ import type { Delegation } from "./types";
 import type { ChildStats } from "./types";
 import { DEFAULT_MODEL, DEFAULT_TOOLS, EXECUTOR_THINKING } from "./constants";
 import { dbg, splitModel, getFinalText, fmtTokens, shortenPath, formatResult } from "./util";
-
-// ─── Module-level state ─────────────────────────────────────────────────────
-
-const delegations = new Map<number, Delegation>();
-let counter = 0;
-let parentSessionFile: string | null = null;
-let _tui: { requestRender(): void } | null = null;
-let _footerData: {
-  getGitBranch(): string | null;
-  onBranchChange(cb: () => void): () => void;
-} | null = null;
-let _ctx: ExtensionContext | null = null;
-
-// Cached child token stats (refreshed by interval, NOT read in render)
-const childStats = new Map<number, ChildStats>();
-let childStatsInterval: ReturnType<typeof setInterval> | null = null;
-
-// Cached footer stats (refreshed on turn_end/agent_settled, NOT every render)
-let cachedStats = {
-  dir: "",
-  branch: "",
-  modelId: "no-model",
-  ctxTokens: 0,
-  ctxWindow: 0,
-  ctxPercent: 0,
-  inToks: 0,
-  outToks: 0,
-};
+import {
+  getDelegations,
+  getDelegation,
+  setDelegation,
+  clearDelegations,
+  getRunningDelegations,
+  getAllDelegations,
+  getCounter,
+  setCounter,
+  incrementCounter,
+  getParentSessionFile,
+  setParentSessionFile,
+  getTui,
+  setTui,
+  getFooterData,
+  setFooterData,
+  getCtx,
+  setCtx,
+  getChildStats,
+  getChildStat,
+  setChildStat,
+  clearChildStats,
+  getChildStatsInterval,
+  setChildStatsInterval,
+  getCachedStats,
+  setCachedStats,
+  requestRender,
+} from "./state";
 
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
@@ -115,26 +115,19 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
 
 // ─── Helpers (imported from util.ts) ─────────────────────────────────────
 
-function getRunningDelegations(): Delegation[] {
-  return [...delegations.values()].filter((d) => d.status === "running");
-}
-
 function updateFooter(): void {
-  if (!_tui) return;
-  try {
-    _tui.requestRender();
-  } catch {
-    /* swallow */
-  }
+  requestRender();
 }
 
 function refreshStats(): void {
-  if (!_ctx || !_footerData) return;
+  const ctx = getCtx();
+  const fd = getFooterData();
+  if (!ctx || !fd) return;
   try {
-    const dir = shortenPath(_ctx.cwd);
+    const dir = shortenPath(ctx.cwd);
     let branch = "";
     try {
-      branch = _footerData.getGitBranch() || "";
+      branch = fd.getGitBranch() || "";
     } catch {
       /* ignore */
     }
@@ -145,16 +138,16 @@ function refreshStats(): void {
     let ctxTokens = 0;
     let ctxPercent = 0;
     try {
-      modelId = _ctx.model?.id ?? "no-model";
-      ctxWindow = _ctx.model?.contextWindow ?? 0;
+      modelId = ctx.model?.id ?? "no-model";
+      ctxWindow = ctx.model?.contextWindow ?? 0;
       // Use getContextUsage for context-level info
-      const usage = _ctx.getContextUsage();
+      const usage = ctx.getContextUsage();
       if (usage) {
         ctxTokens = usage.tokens ?? 0;
         ctxWindow = usage.contextWindow;
         ctxPercent = usage.percent ?? 0;
       }
-      for (const e of _ctx.sessionManager.getBranch()) {
+      for (const e of ctx.sessionManager.getBranch()) {
         if (e.type === "message" && e.message?.role === "assistant") {
           const u = (e.message as any).usage;
           if (u) {
@@ -166,7 +159,7 @@ function refreshStats(): void {
     } catch {
       /* ignore */
     }
-    cachedStats = { dir, branch, modelId, ctxTokens, ctxWindow, ctxPercent, inToks, outToks };
+    setCachedStats({ dir, branch, modelId, ctxTokens, ctxWindow, ctxPercent, inToks, outToks });
   } catch (err: any) {
     dbg(`refreshStats error: ${err?.message}`);
   }
@@ -174,16 +167,17 @@ function refreshStats(): void {
 
 /** Start the interval that refreshes child token stats from disk. */
 function ensureChildStatsInterval(): void {
-  if (childStatsInterval) return;
-  childStatsInterval = setInterval(() => {
+  if (getChildStatsInterval()) return;
+  const si = setInterval(() => {
     const running = getRunningDelegations();
     if (running.length === 0) {
       // No running delegations — clear interval
-      if (childStatsInterval) {
-        clearInterval(childStatsInterval);
-        childStatsInterval = null;
+      const existing = getChildStatsInterval();
+      if (existing) {
+        clearInterval(existing);
+        setChildStatsInterval(null);
       }
-      childStats.clear();
+      clearChildStats();
       return;
     }
     let changed = false;
@@ -202,9 +196,9 @@ function ensureChildStatsInterval(): void {
             }
           }
         }
-        const cached = childStats.get(d.jobId);
+        const cached = getChildStat(d.jobId);
         if (!cached || cached.in !== childIn || cached.out !== childOut) {
-          childStats.set(d.jobId, { in: childIn, out: childOut });
+          setChildStat(d.jobId, { in: childIn, out: childOut });
           changed = true;
         }
       } catch {
@@ -215,22 +209,24 @@ function ensureChildStatsInterval(): void {
       updateFooter();
     }
   }, 1000);
+  setChildStatsInterval(si);
 }
 
 /** Stop child stats interval if it's running and no running delegations. */
 function stopChildStatsIntervalIfEmpty(): void {
-  if (!childStatsInterval) return;
+  const si = getChildStatsInterval();
+  if (!si) return;
   if (getRunningDelegations().length === 0) {
-    clearInterval(childStatsInterval);
-    childStatsInterval = null;
-    childStats.clear();
+    clearInterval(si);
+    setChildStatsInterval(null);
+    clearChildStats();
   }
 }
 
 // ─── Delivery — send pending results to orchestrator via sendUserMessage ──
 
 function deliverPending(pi: ExtensionAPI): void {
-  const pending = [...delegations.values()].filter(
+  const pending = getAllDelegations().filter(
     (d) =>
       (d.status === "done" || d.status === "failed" || d.status === "cancelled") &&
       !d.delivered,
@@ -239,7 +235,8 @@ function deliverPending(pi: ExtensionAPI): void {
   for (const d of pending) {
     const text = formatResult(d);
     try {
-      if (_ctx?.isIdle() === true) {
+      const ctx = getCtx();
+      if (ctx?.isIdle() === true) {
         pi.sendUserMessage(text);
       } else {
         pi.sendUserMessage(text, { deliverAs: "steer" });
@@ -258,14 +255,15 @@ function deliverPending(pi: ExtensionAPI): void {
 function buildConversationItems(): SelectItem[] {
   const items: SelectItem[] = [];
   // Main/parent session as first item
-  if (parentSessionFile) {
+  const psf = getParentSessionFile();
+  if (psf) {
     items.push({
-      value: parentSessionFile,
+      value: psf,
       label: "main",
       description: "Parent orchestrator session",
     });
   }
-  for (const d of delegations.values()) {
+  for (const d of getAllDelegations()) {
     const statusChar =
       d.status === "running"
         ? "*"
@@ -386,7 +384,7 @@ function spawnChild(d: Delegation, pi: ExtensionAPI): void {
           tools: d.tools,
           cwd: d.cwd,
           childSessionFile: d.childSessionFile,
-          parentSessionFile,
+          parentSessionFile: getParentSessionFile(),
           result: d.result,
           stderr: d.stderr.slice(0, 2000),
           startedAt: d.startedAt,
@@ -423,7 +421,7 @@ function spawnChild(d: Delegation, pi: ExtensionAPI): void {
           tools: d.tools,
           cwd: d.cwd,
           childSessionFile: d.childSessionFile,
-          parentSessionFile,
+          parentSessionFile: getParentSessionFile(),
           result: "",
           stderr: d.stderr.slice(0, 2000),
           startedAt: d.startedAt,
@@ -462,12 +460,12 @@ export default function (pi: ExtensionAPI) {
   // ── Session reconstruction + footer setup ────────────────────────────
 
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-    parentSessionFile = ctx.sessionManager.getSessionFile() ?? null;
-    _ctx = ctx;
+    setParentSessionFile(ctx.sessionManager.getSessionFile() ?? null);
+    setCtx(ctx);
 
     // Reconstruct delegations map from persisted custom entries
-    delegations.clear();
-    childStats.clear();
+    clearDelegations();
+    clearChildStats();
     let maxJobId = 0;
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type === "custom" && entry.customType === "minmux-delegation") {
@@ -496,7 +494,7 @@ export default function (pi: ExtensionAPI) {
           errorMessage = "interrupted by restart";
         }
 
-        delegations.set(jobId, {
+        setDelegation(jobId, {
           jobId,
           goal: (d.goal as string) ?? "",
           model: (d.model as string) ?? DEFAULT_MODEL,
@@ -514,12 +512,12 @@ export default function (pi: ExtensionAPI) {
         });
       }
     }
-    counter = maxJobId;
+    setCounter(maxJobId);
 
     // Install custom footer
     ctx.ui.setFooter((tui, theme, footerData) => {
-      _tui = tui;
-      _footerData = footerData;
+      setTui(tui);
+      setFooterData(footerData);
 
       // Initial stats refresh
       refreshStats();
@@ -533,8 +531,8 @@ export default function (pi: ExtensionAPI) {
       return {
         dispose: () => {
           unsubBranch();
-          _tui = null;
-          _footerData = null;
+          setTui(null);
+          setFooterData(null);
         },
         invalidate() {},
         render(width: number): string[] {
@@ -542,26 +540,27 @@ export default function (pi: ExtensionAPI) {
           const runningDel = getRunningDelegations();
 
           // --- Line 1: main session stats (always shown) ---
-          const branchPart = cachedStats.branch
-            ? theme.fg("accent", cachedStats.branch) + " "
+          const cs = getCachedStats();
+          const branchPart = cs.branch
+            ? theme.fg("accent", cs.branch) + " "
             : "";
           let ctxInfo = "";
-          if (cachedStats.ctxWindow > 0) {
-            ctxInfo = `ctx:${fmtTokens(cachedStats.ctxTokens)}/${fmtTokens(cachedStats.ctxWindow)}`;
-            if (cachedStats.ctxPercent > 0) {
-              ctxInfo += ` ${cachedStats.ctxPercent}%`;
+          if (cs.ctxWindow > 0) {
+            ctxInfo = `ctx:${fmtTokens(cs.ctxTokens)}/${fmtTokens(cs.ctxWindow)}`;
+            if (cs.ctxPercent > 0) {
+              ctxInfo += ` ${cs.ctxPercent}%`;
             }
           }
           const line1 = theme.fg(
             "dim",
-            `${cachedStats.dir} ${theme.fg("text", "|")} ${branchPart}${cachedStats.modelId} ${theme.fg("text", "|")} ${ctxInfo} ${theme.fg("text", "|")} in:${fmtTokens(cachedStats.inToks)} out:${fmtTokens(cachedStats.outToks)}`,
+            `${cs.dir} ${theme.fg("text", "|")} ${branchPart}${cs.modelId} ${theme.fg("text", "|")} ${ctxInfo} ${theme.fg("text", "|")} in:${fmtTokens(cs.inToks)} out:${fmtTokens(cs.outToks)}`,
           );
           lines.push(truncateToWidth(line1, width));
 
           // --- Lines 2+: running delegation lines ---
           for (const d of runningDel) {
             const modelId = splitModel(d.model).id;
-            const cs = childStats.get(d.jobId);
+            const cs = getChildStat(d.jobId);
             const childIn = cs?.in ?? 0;
             const childOut = cs?.out ?? 0;
             const goalSummary = d.goal.length > 30 ? d.goal.slice(0, 30) + "..." : d.goal;
@@ -602,12 +601,13 @@ export default function (pi: ExtensionAPI) {
 
   // ── session_shutdown — SIGTERM all running children ──────────────────
   pi.on("session_shutdown", async () => {
-    if (childStatsInterval) {
-      clearInterval(childStatsInterval);
-      childStatsInterval = null;
+    const si = getChildStatsInterval();
+    if (si) {
+      clearInterval(si);
+      setChildStatsInterval(null);
     }
-    childStats.clear();
-    for (const d of delegations.values()) {
+    clearChildStats();
+    for (const d of getAllDelegations()) {
       if (d.proc && !d.proc.killed) {
         try {
           d.proc.kill("SIGTERM");
@@ -616,9 +616,9 @@ export default function (pi: ExtensionAPI) {
         }
       }
     }
-    _tui = null;
-    _footerData = null;
-    _ctx = null;
+    setTui(null);
+    setFooterData(null);
+    setCtx(null);
   });
 
   // ── ASYNC delegate tool (fire-and-forget, auto-delivery via sendUserMessage) ─
@@ -693,8 +693,8 @@ export default function (pi: ExtensionAPI) {
         const child = SessionManager.create(
           cwd,
           undefined,
-          parentSessionFile
-            ? { parentSession: parentSessionFile }
+          getParentSessionFile()
+            ? { parentSession: getParentSessionFile()! }
             : undefined,
         );
         childSessionFile = child.getSessionFile()!;
@@ -714,8 +714,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       // Allocate job ID
-      counter++;
-      const jobId = counter;
+      const jobId = incrementCounter();
 
       // Build delegation
       const d: Delegation = {
@@ -732,7 +731,7 @@ export default function (pi: ExtensionAPI) {
         startedAt: Date.now(),
         delivered: false,
       };
-      delegations.set(jobId, d);
+      setDelegation(jobId, d);
 
       // Persist initial entry
       try {
@@ -744,7 +743,7 @@ export default function (pi: ExtensionAPI) {
           tools,
           cwd,
           childSessionFile,
-          parentSessionFile,
+          parentSessionFile: getParentSessionFile(),
           startedAt: d.startedAt,
         });
       } catch (e: any) {
@@ -811,7 +810,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerShortcut(key, {
       description: `Open delegation #${jobId} in a new tmux window`,
       handler: async (ctx: ExtensionContext) => {
-        const d = delegations.get(jobId);
+        const d = getDelegation(jobId);
         if (!d) {
           ctx.ui.notify(`No delegation #${jobId}`, "info");
           return;
@@ -826,7 +825,7 @@ export default function (pi: ExtensionAPI) {
     description: "List all delegations and open one in tmux",
     handler: async (ctx: ExtensionContext) => {
       const chosen = await ctx.ui.custom<string | null>(
-        (_tui, theme, _keybindings, done) => {
+        (_tuiParam, theme, _keybindings, done) => {
           const items = buildConversationItems();
           const selectList = new SelectList(items, 15, makeSelectListTheme(theme));
           selectList.onSelect = (item: SelectItem) => {
@@ -861,11 +860,11 @@ export default function (pi: ExtensionAPI) {
         { overlay: true, overlayOptions: { anchor: "center", width: 72, maxHeight: 22 } },
       );
       if (!chosen) return;
-      if (parentSessionFile && chosen === parentSessionFile) {
+      if (getParentSessionFile() && chosen === getParentSessionFile()) {
         ctx.ui.notify("Main session is already open", "info");
         return;
       }
-      for (const d of delegations.values()) {
+      for (const d of getAllDelegations()) {
         if (d.childSessionFile === chosen) {
           inspectInTmux(d, ctx);
           return;
