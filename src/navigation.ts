@@ -30,7 +30,7 @@ import {
   getParentSessionFile,
 } from "./state";
 import { liveViewCommand } from "./live-view";
-import { openInspectionPane, isInsideTmux } from "./pane";
+import { openInspectionPane, openInspectionWindow, isInsideTmux } from "./pane";
 
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
@@ -78,8 +78,19 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
     return ok;
   }
 
-  // Path B: not inside tmux -> no current window to split; fall back to
-  // a detached tmux session the user attaches from another terminal.
+  // Path B: not inside tmux -> cannot split the current window in place.
+  // First try to open a VISIBLE new terminal window (so the user still gets
+  // a second window for inspection, e.g. when pi runs in a plain VSCode
+  // terminal). If no terminal emulator is available, fall back to a detached
+  // tmux session the user attaches from another terminal.
+  if (openInspectionWindow(d.cwd, cmd, `mx #${d.jobId} (${d.status})`)) {
+    if (d.status === "running") {
+      ctx.ui.notify(`Inspecting #${d.jobId} live (read-only) in a new terminal window. Ctrl+C there to close.`, "info");
+    } else {
+      ctx.ui.notify(`Opened #${d.jobId} in a new terminal window.`, "info");
+    }
+    return true;
+  }
   return openDetached(d, cmd, ctx);
 }
 

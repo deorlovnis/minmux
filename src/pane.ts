@@ -31,9 +31,9 @@
  * @module
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { dbg } from "./util";
+import { dbg, shellQuote } from "./util";
 import { getMainPaneId } from "./state";
 
 /** Width (percentage of the window) given to a new inspection pane. */
@@ -173,4 +173,67 @@ export function openInspectionPane(
   const paneId = r.stdout?.toString().trim();
   if (paneId) _inspectPaneId = paneId;
   return true;
+}
+
+// ─── New terminal window fallback (when pi is NOT inside tmux) ───────────────
+
+/**
+ * Terminal emulators that can be spawned as a new visible window. Each entry
+ * maps to the argv prefix used to run `sh -c <command>` in a fresh window.
+ * Used when pi is NOT inside tmux (e.g. running in a plain VSCode terminal)
+ * so the user still gets a visible second window for inspection.
+ */
+const TERMINAL_EMULATORS: Array<{ bin: string; args: string[] }> = [
+  { bin: "gnome-terminal", args: ["--"] },
+  { bin: "xfce4-terminal", args: ["-x"] },
+  { bin: "konsole", args: ["-e"] },
+  { bin: "xterm", args: ["-e"] },
+];
+
+/**
+ * Return the first available terminal-emulator binary, or null if none.
+ */
+function findTerminalEmulator(): { bin: string; args: string[] } | null {
+  for (const e of TERMINAL_EMULATORS) {
+    const r = spawnSync("sh", ["-c", `command -v ${e.bin} >/dev/null 2>&1`], { stdio: "ignore" });
+    if (r.status === 0) return e;
+  }
+  return null;
+}
+
+/**
+ * Open the inspection command in a NEW visible terminal window (when pi is not
+ * inside tmux and therefore cannot split the current window in place). The
+ * window runs the command; when it exits (Ctrl+C on the live tail, /exit on
+ * interactive pi) the window closes.
+ *
+ * @param cwd - Working directory for the new window
+ * @param command - Shell command string to run
+ * @param title - Window title
+ * @returns true if a window was spawned; false if no terminal emulator found
+ */
+export function openInspectionWindow(
+  cwd: string,
+  command: string,
+  title: string,
+): boolean {
+  const term = findTerminalEmulator();
+  if (!term) return false;
+  // Run in the delegation cwd, then the inspection command. The shell exits
+  // when the command exits, closing the window.
+  const fullCmd = `cd ${shellQuote(cwd)} && ${command}`;
+  const argv = [...term.args, "sh", "-c", fullCmd];
+  // gnome-terminal accepts --title=...; harmless to pass to others? Only add
+  // for gnome-terminal to avoid arg errors on other emulators.
+  if (term.bin === "gnome-terminal") {
+    argv.unshift(`--title=${title}`);
+  }
+  try {
+    const child = spawn(term.bin, argv, { stdio: "ignore", detached: true });
+    child.unref();
+    return true;
+  } catch (err: any) {
+    dbg(`openInspectionWindow spawn ${term.bin}: ${err?.message ?? err}`);
+    return false;
+  }
 }
