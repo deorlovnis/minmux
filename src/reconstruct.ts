@@ -26,6 +26,9 @@ export function reconstructDelegations(ctx: ExtensionContext): number {
   clearDelegations();
   clearChildStats();
   let maxJobId = 0;
+  // Iterate ALL entries in append order. For a jobId with multiple entries
+  // (one "running" at dispatch, one "done"/"failed"/"cancelled" at finish),
+  // the LAST entry wins — later entries overwrite earlier ones via setDelegation.
   for (const entry of ctx.sessionManager.getEntries()) {
     if (entry.type === "custom" && entry.customType === "minmux-delegation") {
       const d = entry.data as Record<string, unknown> | undefined;
@@ -36,23 +39,30 @@ export function reconstructDelegations(ctx: ExtensionContext): number {
       const finishedAt = d.finishedAt as number | undefined;
       const storedStatus = (d.status as string) ?? "failed";
 
-      // If stored as "running" with no finishedAt, it can't survive a restart
-      let status: Delegation["status"] = "failed";
+      // Derive final status from this entry
+      let status: Delegation["status"];
       let errorMessage: string | undefined;
+
       if (storedStatus === "running" && !finishedAt) {
+        // Persisted "running" with no finishedAt means the child was
+        // interrupted by a restart/crash — mark as failed.
         status = "failed";
         errorMessage = "interrupted by restart";
       } else if (finishedAt) {
+        // Terminal entry with a finishedAt timestamp — use its status verbatim
         if (storedStatus === "done") status = "done";
         else if (storedStatus === "failed") status = "failed";
         else if (storedStatus === "cancelled") status = "cancelled";
+        else status = "failed";
         errorMessage = (d.errorMessage as string) ?? undefined;
       } else {
-        // Not "running" but also no finishedAt — treat as failed/interrupted
+        // Any other entry without finishedAt is a crash orphan
         status = "failed";
         errorMessage = "interrupted by restart";
       }
 
+      // Call setDelegation for EVERY entry — later entries overwrite earlier
+      // ones, so the final persisted state ("done"/"failed"/"cancelled") wins.
       setDelegation(jobId, {
         jobId,
         goal: (d.goal as string) ?? "",
