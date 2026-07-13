@@ -82,6 +82,19 @@ export function fmtTokens(n: number): string {
   return String(n);
 }
 
+// ─── Shell helpers ──────────────────────────────────────────────────────────
+
+/**
+ * Quote a string for safe inclusion in a `sh -c` command string.
+ * Uses single-quote escaping (POSIX-safe).
+ *
+ * @param s - Raw string to quote
+ * @returns Single-quoted, safely-escaped string
+ */
+export function shellQuote(s: string): string {
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
 // ─── Path helpers ───────────────────────────────────────────────────────────
 
 /**

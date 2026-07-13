@@ -10,7 +10,7 @@
  * @module
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -24,72 +24,101 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 import type { Delegation } from "./types";
-import { dbg, splitModel } from "./util";
+import { dbg, shellQuote, splitModel } from "./util";
 import {
   getAllDelegations,
   getParentSessionFile,
 } from "./state";
-import { openLiveView } from "./live-view";
+import { liveViewCommand } from "./live-view";
+import { openInspectionPane } from "./pane";
 
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
 /**
- * Open a delegation's child session in a new tmux window (or focus an existing one).
+ * Open a delegation's child session in a RIGHT-HAND pane of the current tmux
+ * window (in-place split). The main pi session stays on the left; the
+ * inspection pane runs on the right. Closing the inspection command returns
+ * the main pane to full width.
+ *
+ * - running delegation -> read-only live tail (the child is still writing the
+ *   session file; a second interactive pi would corrupt it since pi does not
+ *   lock the file). Safe to inspect mid-flight.
+ * - finished delegation -> interactive `pi --session` resume.
+ *
+ * Requires pi to be inside tmux. Falls back to a detached tmux session when
+ * pi is not inside tmux (no current window to split).
  *
  * @param d - The delegation to inspect
  * @param ctx - Extension context for notifications
- * @returns true if the window was opened/focused; false otherwise
+ * @returns true if a pane/session was opened or focused; false otherwise
  */
 function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
-  // A running delegation's session file is being written by the background
-  // executor. Opening a second interactive `pi --session <file>` would put
-  // two writers on the same JSONL and corrupt it (pi does not lock the
-  // file). So for running delegations we open a READ-ONLY live tail instead
-  // — safe to inspect mid-flight. Finished delegations open interactively.
-  if (d.status === "running") {
-    return openLiveView(d, ctx);
-  }
   if (!d.childSessionFile) {
     ctx.ui.notify(`Delegation #${d.jobId} has no session file`, "info");
     return false;
   }
-  const label = `mx-${d.jobId}`;
+  // Build the command to run in the inspection pane.
+  const cmd = d.status === "running"
+    ? liveViewCommand(d.childSessionFile)
+    : `pi --session ${shellQuote(d.childSessionFile)}`;
 
-  // Path A: pi is inside tmux -> open a new window in the current session
+  // Path A: pi is inside tmux -> split the current window left (main) / right (inspection).
   if (process.env.TMUX) {
-    try {
-      const r = spawnSync("tmux", ["select-window", "-t", label], { stdio: "ignore" });
-      if (r.status === 0) return true;
-    } catch (err: any) {
-      dbg(`inspectInTmux select-window #${d.jobId}: ${err?.message ?? err}`);
+    const ok = openInspectionPane(d.jobId, d.cwd, cmd, ctx);
+    if (ok && d.status === "running") {
+      ctx.ui.notify(
+        `Inspecting #${d.jobId} live (read-only) in the right pane. Ctrl+C there to close & restore full width.`,
+        "info",
+      );
     }
-    try {
-      const proc = spawn("tmux", ["new-window", "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile], { stdio: "ignore", detached: true });
-      proc.unref();
-      return true;
-    } catch (err: any) {
-      dbg(`inspectInTmux new-window #${d.jobId}: ${err?.message ?? err}`);
-      ctx.ui.notify(`Failed to open tmux window: ${err?.message ?? err}`, "error");
-      return false;
-    }
+    return ok;
   }
 
-  // Path B: pi is NOT inside tmux -> create a detached tmux session + tell the user how to attach
+  // Path B: pi is NOT inside tmux -> no current window to split; fall back to
+  // a detached tmux session the user attaches from another terminal.
+  return openDetached(d, cmd, ctx);
+}
+
+/**
+ * Fallback for when pi is not running inside tmux: create (or reuse) a
+ * detached tmux session running the inspection command, and tell the user how
+ * to attach. The in-place split experience requires running pi inside tmux.
+ *
+ * @param d - The delegation to inspect
+ * @param cmd - `sh -c` command string to run
+ * @param ctx - Extension context for notifications
+ * @returns true on success
+ */
+function openDetached(d: Delegation, cmd: string, ctx: ExtensionContext): boolean {
+  const label = `mx-${d.jobId}`;
   try {
-    const r = spawnSync("tmux", ["new-session", "-d", "-s", label, "-n", label, "-c", d.cwd, "pi", "--session", d.childSessionFile], { stdio: "ignore" });
+    const r = spawnSync(
+      "tmux",
+      ["new-session", "-d", "-s", label, "-n", label, "-c", d.cwd, cmd],
+      { stdio: "ignore" },
+    );
     if (r.status !== 0) {
-      // maybe the session already exists
+      // maybe the session already exists from a prior open
       const h = spawnSync("tmux", ["has-session", "-t", label], { stdio: "ignore" });
       if (h.status !== 0) {
-        ctx.ui.notify("tmux not available. Install tmux, or run pi inside tmux (tmux new -s pi; pi).", "warning");
+        ctx.ui.notify(
+          "Run pi inside tmux for in-place split: tmux new -s pi; pi",
+          "warning",
+        );
         return false;
       }
     }
-    ctx.ui.notify(`Opened delegation #${d.jobId} in tmux session ${label}. Attach in another terminal: tmux attach -t ${label}`, "info");
+    ctx.ui.notify(
+      `Delegation #${d.jobId} in tmux session ${label}. Attach in another terminal: tmux attach -t ${label}`,
+      "info",
+    );
     return true;
   } catch (err: any) {
-    dbg(`inspectInTmux new-session #${d.jobId}: ${err?.message ?? err}`);
-    ctx.ui.notify("tmux not available. Install tmux, or run pi inside tmux (tmux new -s pi; pi).", "warning");
+    dbg(`openDetached #${d.jobId}: ${err?.message ?? err}`);
+    ctx.ui.notify(
+      "Run pi inside tmux for in-place split: tmux new -s pi; pi",
+      "warning",
+    );
     return false;
   }
 }
@@ -194,8 +223,9 @@ function makeSelectListTheme(theme: Theme) {
  */
 export function registerNavigation(pi: ExtensionAPI): void {
   // ── Keyboard shortcuts for tmux-based navigation ──────────────────────
-  // shift+1..shift+9 open delegation N in a new tmux window
-  // shift+0 opens a selectable list overlay
+  // shift+1..shift+9 open delegation N in a right-hand pane of the current
+  // tmux window (in-place split: main stays left, inspection on the right).
+  // shift+0 opens a selectable list overlay.
   //
   // Terminals send shift+digit as the shifted symbol, not as "shift+1".
   // So shortcuts are registered with the symbol keys (e.g. "!" for shift+1).
@@ -206,7 +236,7 @@ export function registerNavigation(pi: ExtensionAPI): void {
     const key = shiftKeys[i]!;
     const rank = i + 1; // 1-based recency rank (1 = newest)
     pi.registerShortcut(key, {
-      description: `Open delegation #${rank} in a new tmux window`,
+      description: `Open delegation #${rank} in a right-hand pane`,
       handler: async (ctx: ExtensionContext) => {
         const recent = getRecentDelegations(9);
         const d = recent[i]; // index = rank-1
@@ -221,7 +251,7 @@ export function registerNavigation(pi: ExtensionAPI): void {
 
   // shift+0 sends ")" - opens a selectable list overlay of all delegations
   pi.registerShortcut(")", {
-    description: "List all delegations and open one in tmux",
+    description: "List all delegations and open one in a right-hand pane",
     handler: async (ctx: ExtensionContext) => {
       const chosen = await ctx.ui.custom<string | null>(
         (_tuiParam, theme, _keybindings, done) => {
@@ -245,7 +275,7 @@ export function registerNavigation(pi: ExtensionAPI): void {
               for (const line of selectList.render(innerW)) {
                 result.push(" " + line);
               }
-              result.push(theme.fg("dim", " up/down move * enter/right open in tmux * left/esc cancel"));
+              result.push(theme.fg("dim", " up/down move * enter/right open in right pane * left/esc cancel"));
               return result;
             },
             invalidate(): void {
