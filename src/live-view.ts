@@ -9,7 +9,7 @@
  * file gets corrupted and the running delegation can break.
  *
  * Mid-flight inspection must therefore be READ-ONLY. `liveViewCommand()`
- * returns a shell pipeline `tail -n 300 -F <session> | node live-view.mjs`
+ * returns a shell pipeline `tail -n 300 -F <session> | node live-viewer.mjs`
  * that the caller runs inside an inspection pane. The viewer only reads
  * stdin; it never touches the session file, so it is always safe to run
  * against a live child.
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { shellQuote } from "./util";
 
 /** Absolute path to the read-only pretty-printer (sibling .mjs on disk). */
-const VIEWER_PATH = fileURLToPath(new URL("./live-view.mjs", import.meta.url));
+const VIEWER_PATH = fileURLToPath(new URL("./live-viewer.mjs", import.meta.url));
 
 /** Number of trailing session lines to show before entering follow mode. */
 const TAIL_LINES = 300;

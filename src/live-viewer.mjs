@@ -2,7 +2,7 @@
 /**
  * Read-only live viewer for a pi session JSONL stream piped on stdin.
  *
- * Invoked as:  tail -n 300 -F <session.jsonl> | node live-view.mjs
+ * Invoked as:  tail -n 300 -F <session.jsonl> | node live-viewer.mjs
  *
  * It ONLY reads stdin — never writes to the session file — so it is safe to
  * run against a delegation child session that is still being written to by
@@ -11,7 +11,7 @@
  * corrupt the JSONL), but a read-only tail is always safe.
  *
  * Usage:
- *   tail -n 300 -F /path/to/session.jsonl | node live-view.mjs
+ *   tail -n 300 -F /path/to/session.jsonl | node live-viewer.mjs
  *
  * @module
  */
