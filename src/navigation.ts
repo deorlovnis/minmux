@@ -29,6 +29,7 @@ import {
   getAllDelegations,
   getParentSessionFile,
 } from "./state";
+import { openLiveView } from "./live-view";
 
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
@@ -40,9 +41,13 @@ import {
  * @returns true if the window was opened/focused; false otherwise
  */
 function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
+  // A running delegation's session file is being written by the background
+  // executor. Opening a second interactive `pi --session <file>` would put
+  // two writers on the same JSONL and corrupt it (pi does not lock the
+  // file). So for running delegations we open a READ-ONLY live tail instead
+  // — safe to inspect mid-flight. Finished delegations open interactively.
   if (d.status === "running") {
-    ctx.ui.notify(`Delegation #${d.jobId} still running; wait for it to finish`, "info");
-    return false;
+    return openLiveView(d, ctx);
   }
   if (!d.childSessionFile) {
     ctx.ui.notify(`Delegation #${d.jobId} has no session file`, "info");
