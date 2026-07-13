@@ -43,6 +43,8 @@ let _parentSessionFile: string | null = null;
 let _tui: TuiRef | null = null;
 let _footerData: FooterDataRef | null = null;
 let _ctx: ExtensionContext | null = null;
+/** tmux pane id of the main pi pane, captured at session_start (null if not in tmux). */
+let _mainPaneId: string | null = null;
 const _childStats = new Map<number, ChildStats>();
 let _childStatsInterval: ReturnType<typeof setInterval> | null = null;
 let _cachedStats: DisplayStats = {
@@ -105,6 +107,16 @@ export function getParentSessionFile(): string | null {
 
 export function setParentSessionFile(v: string | null): void {
   _parentSessionFile = v;
+}
+
+// ─── Main tmux pane id ───────────────────────────────────────────────────────
+
+export function getMainPaneId(): string | null {
+  return _mainPaneId;
+}
+
+export function setMainPaneId(v: string | null): void {
+  _mainPaneId = v;
 }
 
 // ─── TUI ref ────────────────────────────────────────────────────────────────

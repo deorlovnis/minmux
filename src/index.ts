@@ -34,12 +34,14 @@ import {
   setFooterData,
   refreshStats,
   requestRender,
+  setMainPaneId,
 } from "./state";
 import { createFooter } from "./footer";
 import { registerNavigation } from "./navigation";
 import { registerDelegateTool } from "./delegate-tool";
 import { reconstructDelegations } from "./reconstruct";
 import { deliverPending } from "./delivery";
+import { currentTmuxPaneId } from "./pane";
 
 export default function (pi: ExtensionAPI) {
   // ── Session reconstruction + footer setup ────────────────────────────
@@ -47,6 +49,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx: ExtensionContext) => {
     setParentSessionFile(ctx.sessionManager.getSessionFile() ?? null);
     setCtx(ctx);
+
+    // Capture the main pi pane id (when running inside tmux) so later
+    // inspection splits always target THIS pane rather than the active one.
+    setMainPaneId(currentTmuxPaneId());
 
     // Reconstruct delegations from persisted entries
     reconstructDelegations(ctx);
