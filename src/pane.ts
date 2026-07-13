@@ -44,16 +44,19 @@ function paneAlive(paneId: string): boolean {
  *
  * - If an inspection pane for this `jobId` already exists and is alive, it is
  *   focused (no new split created).
- * - Otherwise the current (active) pane is split horizontally: the active pane
- *   keeps the left ~60%, the new pane takes the right ~40% and becomes active.
- * - The new pane runs `sh -c <command>`. When that command exits, tmux closes
- *   the pane (default `remain-on-exit off`) and the remaining panes resize to
- *   fill the window — so the main pi pane returns to full width.
+ * - Otherwise the target pane (or active pane when no target is given) is
+ *   split horizontally: the target keeps the left ~60%, the new pane takes
+ *   the right ~40% and becomes active.
+ * - The new pane runs `command` via tmux's default shell. When that command
+ *   exits, tmux closes the pane (default `remain-on-exit off`) and the
+ *   remaining panes resize to fill the window — so the main pi pane returns
+ *   to full width.
  *
  * @param jobId - Delegation id (keys pane reuse)
  * @param cwd - Working directory for the new pane
- * @param command - `sh -c` command string to run in the pane
+ * @param command - Shell command string to run in the pane (tmux passes it to its default shell as-is)
  * @param ctx - Extension context for notifications
+ * @param targetPaneId - Optional tmux pane id (e.g. "%8") to split; defaults to the active pane
  * @returns true if a pane was opened or focused; false on failure
  */
 export function openInspectionPane(
@@ -61,6 +64,7 @@ export function openInspectionPane(
   cwd: string,
   command: string,
   ctx: ExtensionContext,
+  targetPaneId?: string,
 ): boolean {
   // Reuse / focus an existing pane for this delegation if it is still alive.
   const existing = paneByJob.get(jobId);
@@ -76,21 +80,22 @@ export function openInspectionPane(
     paneByJob.delete(jobId);
   }
 
-  // Split the active pane horizontally; the new pane is on the right and
+  // Split the target pane horizontally; the new pane is on the right and
   // becomes active. `-P -F '#{pane_id}'` prints the new pane's id so we can
   // reuse/focus it later. tmux runs `command` via its default shell, so the
   // command string may contain pipes/quotes (e.g. the live-view pipeline).
+  const splitArgs = [
+    "split-window", "-h", "-p", String(INSPECT_PANE_PCT),
+    "-c", cwd, "-P", "-F", "#{pane_id}",
+  ];
+  if (targetPaneId) {
+    splitArgs.push("-t", targetPaneId);
+  }
+  splitArgs.push(command);
+
   let r: ReturnType<typeof spawnSync>;
   try {
-    r = spawnSync(
-      "tmux",
-      [
-        "split-window", "-h", "-p", String(INSPECT_PANE_PCT),
-        "-c", cwd, "-P", "-F", "#{pane_id}",
-        command,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    r = spawnSync("tmux", splitArgs, { stdio: ["ignore", "pipe", "pipe"] });
   } catch (err: any) {
     dbg(`openInspectionPane split-window #${jobId}: ${err?.message ?? err}`);
     ctx.ui.notify(`Failed to create inspection pane: ${err?.message ?? err}`, "error");

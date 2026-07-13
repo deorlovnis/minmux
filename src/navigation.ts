@@ -32,6 +32,42 @@ import {
 import { liveViewCommand } from "./live-view";
 import { openInspectionPane } from "./pane";
 
+// ─── Tmux detection probe ──────────────────────────────────────────────────
+
+/**
+ * Robustly detect whether we are inside a tmux session and return the current
+ * pane id (e.g. "%8"). Uses `tmux display-message -p '#{pane_id}'` as the
+ * source of truth; does NOT rely on `process.env.TMUX` which may be unset
+ * even when running inside tmux (e.g. when the process was launched via
+ * `env -u TMUX` or inherits from a shell that stripped it).
+ *
+ * @returns The tmux pane id if inside tmux; `null` otherwise
+ */
+function probeTmuxPane(): string | null {
+  // Fast path: if TMUX is set, we're definitely inside tmux.
+  // This avoids spawning a child process in the common case.
+  if (process.env.TMUX) {
+    const r = spawnSync("tmux", ["display-message", "-p", "#{pane_id}"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (r.status === 0) {
+      const id = r.stdout?.toString().trim();
+      if (id) return id;
+    }
+    return null;
+  }
+
+  // Slow path: TMUX is unset, but we might still be inside tmux.
+  // Probe with tmux display-message — if it exits 0 and returns a non-empty
+  // pane id, we are inside tmux and that is the pane to split.
+  const r = spawnSync("tmux", ["display-message", "-p", "#{pane_id}"], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (r.status !== 0) return null;
+  const id = r.stdout?.toString().trim();
+  return id || null;
+}
+
 // ─── Tmux inspection helper ─────────────────────────────────────────────────
 
 /**
@@ -62,9 +98,11 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
     ? liveViewCommand(d.childSessionFile)
     : `pi --session ${shellQuote(d.childSessionFile)}`;
 
-  // Path A: pi is inside tmux -> split the current window left (main) / right (inspection).
-  if (process.env.TMUX) {
-    const ok = openInspectionPane(d.jobId, d.cwd, cmd, ctx);
+  // Path A: probe whether we are inside tmux. If so, split the current window
+  // left (main) / right (inspection), targeting pi's own pane.
+  const paneId = probeTmuxPane();
+  if (paneId) {
+    const ok = openInspectionPane(d.jobId, d.cwd, cmd, ctx, paneId);
     if (ok && d.status === "running") {
       ctx.ui.notify(
         `Inspecting #${d.jobId} live (read-only) in the right pane. Ctrl+C there to close & restore full width.`,
@@ -74,7 +112,7 @@ function inspectInTmux(d: Delegation, ctx: ExtensionContext): boolean {
     return ok;
   }
 
-  // Path B: pi is NOT inside tmux -> no current window to split; fall back to
+  // Path B: not inside tmux -> no current window to split; fall back to
   // a detached tmux session the user attaches from another terminal.
   return openDetached(d, cmd, ctx);
 }
